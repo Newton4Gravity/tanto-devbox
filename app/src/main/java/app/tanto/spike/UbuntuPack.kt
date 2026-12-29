@@ -207,7 +207,7 @@ class UbuntuPackInstaller(
      * rootfs and any verified archive are untouched; a partial
      * .part is kept for resume unless it is provably corrupt.
      */
-    fun download(onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ }): File {
+    fun download(onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> }): File {
         layout.ensureHostDirs()
         if (layout.archiveFile.isFile &&
             layout.archiveFile.length() == manifest.sizeBytes &&
@@ -516,7 +516,7 @@ object TarGzExtractor {
                 }
                 val name = field(header, 0, 100)
                 val prefix = field(header, 345, 155)
-                val mode = octal(header, 100, 8)
+                val mode = octal(header, 100, 8).toInt()
                 val size = octal(header, 124, 12)
                 val type = header[156].toInt().toChar()
                 val linkName = field(header, 157, 100)
