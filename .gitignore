@@ -1,0 +1,3 @@
+# CI-built pinned PRoot binaries: never commit (docs/PINNED_PROOT.md)
+app/src/main/jniLibs/**/libproot*.so
+tools/.proot-build/

@@ -20,6 +20,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Build pinned PRoot (arm64-v8a)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" >/dev/null
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+          bash tools/build-proot.sh | tee proot-build.log
       - name: Decode signing keystore (same-repo only)
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
@@ -48,6 +54,9 @@ jobs:
             echo "apk_sha256=$(sha256sum "$APK" | cut -d' ' -f1)"
             echo "apk_bytes=$(stat -c%s "$APK")"
           } > BUILD_INFO.txt
+          sha256sum app/src/main/jniLibs/arm64-v8a/libproot.so \
+            app/src/main/jniLibs/arm64-v8a/libproot-loader.so \
+            | sed 's|.*/||' >> BUILD_INFO.txt
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256 digest" >> BUILD_INFO.txt || true
           cat BUILD_INFO.txt
           SAFE_REF=$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')

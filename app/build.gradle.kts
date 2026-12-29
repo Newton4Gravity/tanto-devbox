@@ -13,6 +13,16 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0-spike"
+        // Pinned PRoot is built for arm64-v8a only (docs/PINNED_PROOT.md).
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    packaging {
+        jniLibs {
+            // libproot.so + loader are executables, not shared libraries:
+            // they must be extracted to nativeLibraryDir to be exec-able
+            // under W^X. Legacy packaging + extractNativeLibs=true does that.
+            useLegacyPackaging = true
+        }
     }
     signingConfigs {
         create("spike") {
