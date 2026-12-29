@@ -117,17 +117,23 @@ is idempotent and installs nothing:
 
 1. Creates every dir the daemon assumes (`/root/.cache`,
    `/workspaces`, `/state`, `/tmp`, dpkg/apt dirs, `/run/lock`).
-2. Fills an empty `/etc/resolv.conf` / `/etc/hosts`; never
-   overwrites a configured one.
+2. Fills an empty `/etc/hosts`; never overwrites a configured
+   one. DNS is deliberately NOT configured: bootstrap needs no
+   network, and a hardcoded public resolver would silently
+   override owner network policy. Resolver choice is an explicit
+   owner-approved policy in a later slice.
 3. dpkg self-repair preamble: `dpkg --configure -a`, `apt-get check`.
-4. Writes `/state/bootstrap-v1.done` (pack id + version) via rename,
+4. Writes `/state/bootstrap-v2.done` (pack id + version) via rename,
    last — its presence means every step completed in that run.
 
 The runner refuses to start without an installed rootfs or the
 pinned PRoot+loader, stages the script atomically into `home/`
 (bind-mounted `/root`), drains output with a bounded tail, and
-kills the child on timeout (default 600 s). Re-running after a kill
-at any point is safe.
+on timeout (default 600 s) SIGKILLs the PRoot parent — PRoot
+ignores SIGTERM — so the guest tree dies via `PTRACE_O_EXITKILL`
+(`--kill-on-exit` in the argv covers leader exit with lingering
+children), and reports `killConfirmed` only when parent death was
+observed. Re-running after a kill at any point is safe.
 
 ## Gates
 

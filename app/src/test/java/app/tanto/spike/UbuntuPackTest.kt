@@ -388,6 +388,8 @@ class UbuntuPackTest {
         val cmd = ProotArgv.build(prootPaths(), listOf("/bin/sh", "-c", "id"))
         assertEquals("/data/app/lib/libproot.so", cmd.argv.first())
         assertTrue(cmd.argv.containsAll(listOf("-0", "-r", "/data/app/files/rootfs")))
+        // Single-tree lifetime: leader exit kills remaining tracees.
+        assertTrue(cmd.argv.contains("--kill-on-exit"))
         for (bind in listOf(
             "/data/app/files/home:/root",
             "/data/app/files/workspaces:/workspaces",
@@ -438,8 +440,11 @@ class UbuntuPackTest {
         assertTrue(script.contains("dpkg --configure -a"))
         assertFalse(script.contains("apt-get install"))
         assertFalse(script.contains("exec "))
-        // resolv.conf only filled when empty (idempotent, no clobber).
-        assertTrue(script.contains("[ ! -s /etc/resolv.conf ]"))
+        // DNS is owner policy, never a hardcoded public resolver:
+        // bootstrap must not write resolv.conf at all.
+        assertFalse(script.contains("nameserver"))
+        assertFalse(script.contains("1.1.1.1"))
+        assertFalse(script.contains("> /etc/resolv.conf"))
         // Marker written via rename, after the repair steps.
         val markerAt = script.indexOf("mv /state/")
         assertTrue(markerAt > script.indexOf("dpkg --configure -a"))

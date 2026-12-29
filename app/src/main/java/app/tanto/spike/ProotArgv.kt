@@ -82,6 +82,12 @@ object ProotArgv {
             // Fake root: apt/dpkg in the guest expect uid 0; the host
             // process stays the single app uid.
             "-0",
+            // Single-tree lifetime: when the guest leader exits,
+            // PRoot SIGKILLs every remaining tracee instead of
+            // leaving orphans (e.g. dpkg) holding locks. Timeout
+            // kill of the PRoot parent itself relies on
+            // PTRACE_O_EXITKILL; see BootstrapRunner.
+            "--kill-on-exit",
             "-r", paths.rootfs.absolutePath,
             "-b", "/dev",
             "-b", "/proc",

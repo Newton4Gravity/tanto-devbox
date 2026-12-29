@@ -22,7 +22,9 @@ import kotlin.concurrent.thread
 // cold bootstrap is bounded and measurable on its own.
 
 object BootstrapScript {
-    const val VERSION = 1
+    // v2: dropped the hardcoded public DNS resolver (see below);
+    // version bump re-runs bootstrap on existing installs.
+    const val VERSION = 2
     const val GUEST_SCRIPT_PATH = "/root/.tanto-bootstrap.sh"
     const val MARKER_NAME = "bootstrap-v$VERSION.done"
 
@@ -48,11 +50,13 @@ object BootstrapScript {
             |mkdir -p /var/lib/dpkg /var/lib/apt/lists/partial /var/cache/apt/archives/partial
             |mkdir -p /run/lock /var/log
             |chmod 1777 /tmp || true
-            |# DNS: only fill an empty resolv.conf; never overwrite a
-            |# resolver a later slice or the user configured.
-            |if [ ! -s /etc/resolv.conf ]; then
-            |  printf 'nameserver 1.1.1.1\n' > /etc/resolv.conf
-            |fi
+            |# DNS: deliberately NOT configured here. Bootstrap
+            |# installs nothing and needs no network; hardcoding a
+            |# public resolver would silently override the owner's
+            |# network policy. Resolver choice (e.g. inheriting the
+            |# Android link DNS) is an explicit owner-approved
+            |# policy in a later slice, never a bootstrap default.
+            |# /etc/resolv.conf is left exactly as the pack shipped.
             |if [ ! -s /etc/hosts ]; then
             |  printf '127.0.0.1 localhost\n' > /etc/hosts
             |fi
@@ -83,11 +87,19 @@ data class BootstrapResult(
     val timedOut: Boolean,
     val outputTail: String,
     val elapsedMs: Long,
+    /**
+     * On timeout: true only when the PRoot parent was confirmed
+     * dead after SIGKILL (its tracees then die via
+     * PTRACE_O_EXITKILL; --kill-on-exit covers leader exit).
+     * Null when no kill was needed. False = tree may still live;
+     * callers must not start apt/dpkg work on that assumption.
+     */
+    val killConfirmed: Boolean? = null,
 ) {
     val ok: Boolean get() = !timedOut && exitCode == 0
     fun statusLine(): String =
         "bootstrap ok=$ok exit=${exitCode ?: "-"} timeout=$timedOut " +
-            "elapsedMs=$elapsedMs"
+            "killConfirmed=${killConfirmed ?: "-"} elapsedMs=$elapsedMs"
 }
 
 /**
@@ -159,13 +171,27 @@ class BootstrapRunner(
             }
         }
         val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        if (!finished) process.destroyForcibly()
+        var killConfirmed: Boolean? = null
+        if (!finished) {
+            // Process-tree kill, not just the parent: PRoot ignores
+            // SIGTERM (its event loop handles only fatal signals and
+            // ignores terminating ones), so destroy() would hang and
+            // orphan the guest. SIGKILL the PRoot parent instead:
+            // tracees carry PTRACE_O_EXITKILL, so the kernel kills
+            // the whole guest tree when the tracer dies, and
+            // --kill-on-exit (ProotArgv) covers the leader exiting
+            // while children linger. Confirm parent death before
+            // reporting; an unconfirmed kill is reported as such.
+            process.destroyForcibly()
+            killConfirmed = process.waitFor(10, TimeUnit.SECONDS)
+        }
         drain.join(2_000)
         return BootstrapResult(
             exitCode = if (finished) process.exitValue() else null,
             timedOut = !finished,
             outputTail = synchronized(buf) { buf.toString() }.trim(),
             elapsedMs = System.currentTimeMillis() - started,
+            killConfirmed = killConfirmed,
         )
     }
 }
