@@ -4,7 +4,10 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -268,6 +271,18 @@ private fun SpikeScreen(palette: Palette) {
     val unexpectedCount = checks.count { it.state == CheckState.UNEXPECTED }
     val alive = heartbeatAlive(log)
 
+    // Slice 2 supervisor status: read-only view of the persisted
+    // snapshot; the service owns every transition.
+    var supervisorStatus by remember {
+        mutableStateOf(
+            SupervisorStore.inFilesDir(ctx.filesDir).load().statusLine()
+        )
+    }
+    fun refreshSupervisor() {
+        supervisorStatus =
+            SupervisorStore.inFilesDir(ctx.filesDir).load().statusLine()
+    }
+
     val (statusText, statusColor) = when {
         running -> "RUNNING" to palette.amber
         failCount > 0 -> "FAIL" to palette.flame
@@ -359,6 +374,59 @@ private fun SpikeScreen(palette: Palette) {
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                     )
+                }
+            }
+        }
+
+        // Slice 2 supervisor: desired state survives kill/reboot;
+        // start/stop here are the only places desired state changes.
+        ProbeCard(palette) {
+            SectionLabel("SUPERVISOR · SLICE 2", palette)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                supervisorStatus,
+                color = palette.ink,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            Spacer(Modifier.height(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ControlButton("Start supervisor", palette.ink, palette) {
+                    SupervisorService.start(ctx)
+                    copied = false
+                    WxProbeRun.log =
+                        "supervisor start sent (desired=running persisted)"
+                    refreshSupervisor()
+                }
+                ControlButton("Stop supervisor", palette.flame, palette) {
+                    SupervisorService.stop(ctx)
+                    copied = false
+                    WxProbeRun.log =
+                        "supervisor stop sent (desired=stopped persisted)"
+                    refreshSupervisor()
+                }
+                ControlButton("Refresh supervisor status", palette.ink, palette) {
+                    refreshSupervisor()
+                }
+                ControlButton("Show supervisor log", palette.ink, palette) {
+                    val tail = SupervisorStore.inFilesDir(ctx.filesDir).logTail()
+                    copied = false
+                    WxProbeRun.log = tail.ifEmpty { "no supervisor log yet" }
+                    refreshSupervisor()
+                }
+                val pm = ctx.getSystemService(PowerManager::class.java)
+                if (!pm.isIgnoringBatteryOptimizations(ctx.packageName)) {
+                    ControlButton(
+                        "Request battery exemption", palette.amber, palette
+                    ) {
+                        ctx.startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + ctx.packageName),
+                            )
+                        )
+                    }
                 }
             }
         }
