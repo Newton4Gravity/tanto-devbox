@@ -1,6 +1,7 @@
 package app.tanto.spike
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -9,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +35,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 // Slice 0 throwaway UI: W^X + phantom probe. Gates in docs/SLICE0_PROBE.md.
@@ -58,16 +63,48 @@ import kotlin.concurrent.thread
 // Probe logic and gates unchanged; the summary below is a read-only
 // parse of the log text the probe already produces.
 
-private val Bg = Color(0xFF0A0C0A)
-private val CardSurface = Color(0xFF121612)
-private val SurfaceMuted = Color(0xFF1A201A)
-private val Hairline = Color(0xFF263026)
-private val Ink = Color(0xFFE8F0E8)
-private val Muted = Color(0xFF9DB09D)
-private val Signal = Color(0xFF3DFF7A)
-private val FilledAccent = Color(0xFF22C55E)
-private val Flame = Color(0xFFFF3B30)
-private val Amber = Color(0xFFFFB020)
+// DESIGN.md tokens: dark-first, light supported. The light palette keeps
+// the same roles (signal green = live status only, flame = destructive/
+// fail, amber = waiting) with darker status hues so status text keeps
+// >= 4.5:1 contrast on light surfaces; the dark hues would not.
+private data class Palette(
+    val bg: Color,
+    val card: Color,
+    val surfaceMuted: Color,
+    val hairline: Color,
+    val ink: Color,
+    val muted: Color,
+    val signal: Color,
+    val filledAccent: Color,
+    val flame: Color,
+    val amber: Color,
+)
+
+private val DarkPalette = Palette(
+    bg = Color(0xFF0A0C0A),
+    card = Color(0xFF121612),
+    surfaceMuted = Color(0xFF1A201A),
+    hairline = Color(0xFF263026),
+    ink = Color(0xFFE8F0E8),
+    muted = Color(0xFF9DB09D),
+    signal = Color(0xFF3DFF7A),
+    filledAccent = Color(0xFF22C55E),
+    flame = Color(0xFFFF3B30),
+    amber = Color(0xFFFFB020),
+)
+
+private val LightPalette = Palette(
+    bg = Color(0xFFF2F5F2),
+    card = Color(0xFFFFFFFF),
+    surfaceMuted = Color(0xFFE4EBE4),
+    hairline = Color(0xFFB7C6B7),
+    ink = Color(0xFF122012),
+    muted = Color(0xFF3D573D),
+    signal = Color(0xFF0B7A2E),
+    filledAccent = Color(0xFF22C55E),
+    flame = Color(0xFFB42318),
+    amber = Color(0xFF8A5A00),
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,32 +119,59 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         setContent {
+            val dark = isSystemInDarkTheme()
+            val palette = if (dark) DarkPalette else LightPalette
             MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = FilledAccent,
-                    onPrimary = Color.Black,
-                    background = Bg,
-                    onBackground = Ink,
-                    surface = CardSurface,
-                    onSurface = Ink,
-                    surfaceVariant = SurfaceMuted,
-                    onSurfaceVariant = Muted,
-                    outline = Hairline,
-                    error = Flame,
-                )
-            ) { SpikeScreen() }
+                colorScheme = if (dark) {
+                    darkColorScheme(
+                        primary = palette.filledAccent,
+                        onPrimary = Color.Black,
+                        background = palette.bg,
+                        onBackground = palette.ink,
+                        surface = palette.card,
+                        onSurface = palette.ink,
+                        surfaceVariant = palette.surfaceMuted,
+                        onSurfaceVariant = palette.muted,
+                        outline = palette.hairline,
+                        error = palette.flame,
+                    )
+                } else {
+                    lightColorScheme(
+                        primary = palette.filledAccent,
+                        onPrimary = Color.Black,
+                        background = palette.bg,
+                        onBackground = palette.ink,
+                        surface = palette.card,
+                        onSurface = palette.ink,
+                        surfaceVariant = palette.surfaceMuted,
+                        onSurfaceVariant = palette.muted,
+                        outline = palette.hairline,
+                        error = palette.flame,
+                    )
+                }
+            ) { SpikeScreen(palette) }
         }
     }
 }
 
-private enum class CheckState { PASS, FAIL, PENDING }
+// BLOCKED is Gate 1's expected outcome (docs/SLICE0_PROBE.md): direct
+// exec from filesDir is blocked on targetSdk 35, and that denial is a
+// PASS for the design only together with the PRoot gate passing, which
+// the overall verdict enforces by counting every row. UNEXPECTED is
+// filesDir exec succeeding: recorded, never relied on, and not a pass.
+private enum class CheckState { PASS, BLOCKED, UNEXPECTED, FAIL, PENDING }
 
 private data class CheckRow(val label: String, val state: CheckState)
 
-// Display-only parse of Probe.runWx output. A check passes only on an
-// explicit "exit=0"; TIMEOUT / EXCEPTION / MISSING / non-zero exit all
-// read FAIL, and a check that has not run yet reads PENDING. This
-// never feeds back into probe behavior or the pre-registered gates.
+// Display-only parse of Probe.runWx output. System/PRoot checks pass
+// only on an explicit "exit=0"; TIMEOUT / EXCEPTION / MISSING /
+// non-zero exit read FAIL there. The filesDir checks are inverted:
+// an exec denial (permission error, or the shell's 126 for a file it
+// cannot execute) reads BLOCKED, exit=0 reads UNEXPECTED, and any
+// other outcome (timeout, unrelated exception) still reads FAIL, so
+// only a genuine denial counts toward the gate. A check that has not
+// run yet reads PENDING. This never feeds back into probe behavior
+// or the pre-registered gates.
 private fun parseChecks(log: String): List<CheckRow> {
     fun line(label: String): String? =
         log.lineSequence().firstOrNull { it.startsWith("$label:") }
@@ -115,6 +179,19 @@ private fun parseChecks(log: String): List<CheckRow> {
     fun stateOf(label: String): CheckState {
         val l = line(label) ?: return CheckState.PENDING
         return if (l.contains("exit=0 out=")) CheckState.PASS else CheckState.FAIL
+    }
+
+    fun filesDirStateOf(label: String): CheckState {
+        val l = line(label) ?: return CheckState.PENDING
+        val denied = l.contains("Permission denied", ignoreCase = true) ||
+            l.contains("error=13") ||
+            l.contains("Operation not permitted", ignoreCase = true) ||
+            l.contains("exit=126 out=")
+        return when {
+            l.contains("exit=0 out=") -> CheckState.UNEXPECTED
+            denied -> CheckState.BLOCKED
+            else -> CheckState.FAIL
+        }
     }
 
     val proot = when {
@@ -126,8 +203,8 @@ private fun parseChecks(log: String): List<CheckRow> {
         else -> CheckState.PENDING
     }
     return listOf(
-        CheckRow("filesDir script exec", stateOf("wx-filesdir-script")),
-        CheckRow("filesDir binary exec", stateOf("wx-filesdir-binary")),
+        CheckRow("filesDir script exec (expected blocked)", filesDirStateOf("wx-filesdir-script")),
+        CheckRow("filesDir binary exec (expected blocked)", filesDirStateOf("wx-filesdir-binary")),
         CheckRow("system sh child", stateOf("system-sh")),
         CheckRow("PRoot (nativeLibraryDir)", proot),
     )
@@ -139,29 +216,75 @@ private fun parseChecks(log: String): List<CheckRow> {
 private fun heartbeatAlive(log: String): String? =
     Regex("""alive=(\d+)/(\d+)""").findAll(log).lastOrNull()?.value
 
+// Owner of the in-flight W^X probe, held outside the composition so
+// Activity recreation (rotation, split-screen resize, theme change)
+// cannot re-enable Run while the background thread is still writing
+// probe-wx.log. The CAS is the serialization guard; the snapshot
+// state is what a recreated screen re-reads, including the result
+// when the thread finishes after recreation. Process death kills
+// the thread with it, so this can never wedge Run across a restart.
+private object WxProbeRun {
+    private val inFlight = AtomicBoolean(false)
+    var running by mutableStateOf(false)
+        private set
+    var log by mutableStateOf("status: probe ready\npackage: app.tanto.spike")
+
+    fun start(ctx: Context) {
+        if (!inFlight.compareAndSet(false, true)) return
+        running = true
+        log = "running W^X probe..."
+        val appCtx = ctx.applicationContext
+        thread {
+            try {
+                log = Probe.runWx(appCtx)
+            } catch (e: Exception) {
+                log = "probe failed: ${e.javaClass.simpleName}: ${e.message}"
+            } finally {
+                running = false
+                inFlight.set(false)
+            }
+        }
+    }
+}
+
 @Composable
-fun SpikeScreen() {
+private fun SpikeScreen(palette: Palette) {
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var log by remember { mutableStateOf("status: probe ready\npackage: app.tanto.spike") }
-    var running by remember { mutableStateOf(false) }
+    // Read from the recreation-proof owner, not remember: a recreated
+    // screen sees the probe still running (Run stays disabled) and
+    // receives its result when the thread lands.
+    val log = WxProbeRun.log
+    val running = WxProbeRun.running
     var copied by remember { mutableStateOf(false) }
 
     val checks = parseChecks(log)
-    val passCount = checks.count { it.state == CheckState.PASS }
+    // Expected filesDir denial counts toward the gate; the overall
+    // PASS still requires every row, PRoot included, per Gate 1+2.
+    val passCount = checks.count {
+        it.state == CheckState.PASS || it.state == CheckState.BLOCKED
+    }
     val failCount = checks.count { it.state == CheckState.FAIL }
+    val unexpectedCount = checks.count { it.state == CheckState.UNEXPECTED }
     val alive = heartbeatAlive(log)
 
     val (statusText, statusColor) = when {
-        running -> "RUNNING" to Amber
-        failCount > 0 -> "FAIL" to Flame
-        passCount == checks.size -> "PASS" to Signal
-        passCount > 0 -> "PARTIAL" to Amber
-        else -> "READY" to Signal
+        running -> "RUNNING" to palette.amber
+        failCount > 0 -> "FAIL" to palette.flame
+        unexpectedCount > 0 -> "PARTIAL" to palette.amber
+        passCount == checks.size -> "PASS" to palette.signal
+        passCount > 0 -> "PARTIAL" to palette.amber
+        else -> "READY" to palette.signal
     }
 
+    // Outer column scrolls so short-height / landscape / split-screen
+    // viewports can still reach every control; the log card below
+    // therefore takes a bounded height instead of weight(1f), which
+    // a scrollable column cannot measure.
     Column(
-        Modifier.fillMaxSize().background(Bg).padding(horizontal = 20.dp, vertical = 24.dp),
+        Modifier.fillMaxSize().background(palette.bg)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Header: name, what this screen is, live status pill.
@@ -173,23 +296,23 @@ fun SpikeScreen() {
             Column {
                 Text(
                     "TANTO SPIKE",
-                    color = Ink,
+                    color = palette.ink,
                     fontSize = 28.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 2.sp,
                 )
                 Text(
                     "Slice 0 probe · W^X + phantom",
-                    color = Muted,
+                    color = palette.muted,
                     fontSize = 14.sp,
                 )
             }
-            StatusPill(statusText, statusColor)
+            StatusPill(statusText, statusColor, palette)
         }
 
         // Pass/fail summary header card.
-        ProbeCard {
-            SectionLabel("GATE SUMMARY")
+        ProbeCard(palette) {
+            SectionLabel("GATE SUMMARY", palette)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
@@ -200,18 +323,20 @@ fun SpikeScreen() {
                     when {
                         running -> "Probe running…"
                         failCount > 0 -> "FAIL — $passCount/${checks.size} checks passed"
+                        unexpectedCount > 0 ->
+                            "PARTIAL — filesDir exec worked, not relied on"
                         passCount == checks.size -> "PASS — ${checks.size}/${checks.size} checks passed"
                         passCount > 0 -> "PARTIAL — $passCount/${checks.size} checks passed"
                         else -> "No result yet — run the W^X probe"
                     },
-                    color = Ink,
+                    color = palette.ink,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
             Spacer(Modifier.height(12.dp))
             checks.forEach { check ->
-                CheckLine(check.label, check.state)
+                CheckLine(check.label, check.state, palette)
             }
             if (alive != null) {
                 Row(
@@ -219,18 +344,18 @@ fun SpikeScreen() {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
-                        Modifier.size(10.dp).clip(CircleShape).background(Amber)
+                        Modifier.size(10.dp).clip(CircleShape).background(palette.amber)
                     )
                     Spacer(Modifier.width(10.dp))
                     Text(
                         "phantom heartbeat",
-                        color = Ink,
+                        color = palette.ink,
                         fontSize = 14.sp,
                         modifier = Modifier.weight(1f),
                     )
                     Text(
                         alive,
-                        color = Muted,
+                        color = palette.muted,
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                     )
@@ -239,29 +364,23 @@ fun SpikeScreen() {
         }
 
         // Controls: even, full-width, >=48dp targets.
-        ProbeCard {
-            SectionLabel("CONTROLS")
+        ProbeCard(palette) {
+            SectionLabel("CONTROLS", palette)
             Spacer(Modifier.height(12.dp))
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = {
-                        running = true
                         copied = false
-                        log = "running W^X probe..."
-                        thread {
-                            val r = Probe.runWx(ctx)
-                            log = r
-                            running = false
-                        }
+                        WxProbeRun.start(ctx)
                     },
                     enabled = !running,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = FilledAccent,
+                        containerColor = palette.filledAccent,
                         contentColor = Color.Black,
-                        disabledContainerColor = SurfaceMuted,
-                        disabledContentColor = Muted,
+                        disabledContainerColor = palette.surfaceMuted,
+                        disabledContentColor = palette.muted,
                     ),
                 ) {
                     Text(
@@ -270,40 +389,41 @@ fun SpikeScreen() {
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
-                ControlButton("Start phantom (20)", Ink) {
+                ControlButton("Start phantom (20)", palette.ink, palette) {
                     ctx.startForegroundService(
                         Intent(ctx, ProbeService::class.java)
                             .putExtra(ProbeService.EXTRA_COUNT, 20)
                     )
                     copied = false
-                    log = "phantom started: 20 children, heartbeat in probe-heartbeat.log"
+                    WxProbeRun.log = "phantom started: 20 children, heartbeat in probe-heartbeat.log"
                 }
-                ControlButton("Stop phantom", Flame) {
+                ControlButton("Stop phantom", palette.flame, palette) {
                     ctx.startService(
                         Intent(ctx, ProbeService::class.java)
                             .setAction(ProbeService.ACTION_STOP)
                     )
                     copied = false
-                    log = "phantom stop sent"
+                    WxProbeRun.log = "phantom stop sent"
                 }
-                ControlButton("Show heartbeat log", Ink) {
+                ControlButton("Show heartbeat log", palette.ink, palette) {
                     val f = File(ctx.filesDir, "probe-heartbeat.log")
                     copied = false
-                    log = if (f.exists()) f.readText().takeLast(3000)
+                    WxProbeRun.log = if (f.exists()) f.readText().takeLast(3000)
                     else "no heartbeat log yet"
                 }
             }
         }
 
-        // Log card: fills the remaining height, scrolls internally,
-        // selectable, copyable. New output scrolls into view.
+        // Log card: bounded height inside the scrolling outer column,
+        // scrolls internally, selectable, copyable. New output
+        // scrolls into view.
         val logScroll = rememberScrollState()
         LaunchedEffect(log) { logScroll.animateScrollTo(logScroll.maxValue) }
         Surface(
-            modifier = Modifier.fillMaxWidth().weight(1f),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp, max = 420.dp),
             shape = RoundedCornerShape(12.dp),
-            color = CardSurface,
-            border = BorderStroke(1.dp, Hairline),
+            color = palette.card,
+            border = BorderStroke(1.dp, palette.hairline),
         ) {
             Column(Modifier.fillMaxSize().padding(16.dp)) {
                 Row(
@@ -311,7 +431,7 @@ fun SpikeScreen() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SectionLabel("LOG")
+                    SectionLabel("LOG", palette)
                     OutlinedButton(
                         onClick = {
                             clipboard.setText(AnnotatedString(log))
@@ -319,9 +439,9 @@ fun SpikeScreen() {
                         },
                         modifier = Modifier.height(48.dp),
                         shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, Hairline),
+                        border = BorderStroke(1.dp, palette.hairline),
                         colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = if (copied) Signal else Ink,
+                            contentColor = if (copied) palette.signal else palette.ink,
                         ),
                     ) {
                         Text(
@@ -333,11 +453,11 @@ fun SpikeScreen() {
                 }
                 Spacer(Modifier.height(8.dp))
                 SelectionContainer(
-                    Modifier.fillMaxSize().verticalScroll(logScroll)
+                    Modifier.fillMaxWidth().weight(1f).verticalScroll(logScroll)
                 ) {
                     Text(
                         log,
-                        color = Muted,
+                        color = palette.muted,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,
                         fontFamily = FontFamily.Monospace,
@@ -348,7 +468,7 @@ fun SpikeScreen() {
 
         Text(
             "app.tanto.spike · gates: docs/SLICE0_PROBE.md",
-            color = Muted,
+            color = palette.muted,
             fontSize = 12.sp,
             fontFamily = FontFamily.Monospace,
         )
@@ -356,22 +476,22 @@ fun SpikeScreen() {
 }
 
 @Composable
-private fun ProbeCard(content: @Composable () -> Unit) {
+private fun ProbeCard(palette: Palette, content: @Composable () -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
-        color = CardSurface,
-        border = BorderStroke(1.dp, Hairline),
+        color = palette.card,
+        border = BorderStroke(1.dp, palette.hairline),
     ) {
         Column(Modifier.padding(16.dp)) { content() }
     }
 }
 
 @Composable
-private fun SectionLabel(text: String) {
+private fun SectionLabel(text: String, palette: Palette) {
     Text(
         text,
-        color = Muted,
+        color = palette.muted,
         fontSize = 12.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = 2.sp,
@@ -380,11 +500,11 @@ private fun SectionLabel(text: String) {
 }
 
 @Composable
-private fun StatusPill(text: String, color: Color) {
+private fun StatusPill(text: String, color: Color, palette: Palette) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = SurfaceMuted,
-        border = BorderStroke(1.dp, Hairline),
+        color = palette.surfaceMuted,
+        border = BorderStroke(1.dp, palette.hairline),
     ) {
         Row(
             Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -394,7 +514,7 @@ private fun StatusPill(text: String, color: Color) {
             Spacer(Modifier.width(8.dp))
             Text(
                 text,
-                color = Ink,
+                color = palette.ink,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.sp,
@@ -405,11 +525,13 @@ private fun StatusPill(text: String, color: Color) {
 }
 
 @Composable
-private fun CheckLine(label: String, state: CheckState) {
+private fun CheckLine(label: String, state: CheckState, palette: Palette) {
     val (dot, word, wordColor) = when (state) {
-        CheckState.PASS -> Triple(Signal, "PASS", Signal)
-        CheckState.FAIL -> Triple(Flame, "FAIL", Flame)
-        CheckState.PENDING -> Triple(Hairline, "—", Muted)
+        CheckState.PASS -> Triple(palette.signal, "PASS", palette.signal)
+        CheckState.BLOCKED -> Triple(palette.signal, "BLOCKED — PASS", palette.signal)
+        CheckState.UNEXPECTED -> Triple(palette.amber, "EXEC WORKED", palette.amber)
+        CheckState.FAIL -> Triple(palette.flame, "FAIL", palette.flame)
+        CheckState.PENDING -> Triple(palette.hairline, "—", palette.muted)
     }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -417,7 +539,7 @@ private fun CheckLine(label: String, state: CheckState) {
     ) {
         Box(Modifier.size(10.dp).clip(CircleShape).background(dot))
         Spacer(Modifier.width(10.dp))
-        Text(label, color = Ink, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Text(label, color = palette.ink, fontSize = 14.sp, modifier = Modifier.weight(1f))
         Text(
             word,
             color = wordColor,
@@ -429,14 +551,19 @@ private fun CheckLine(label: String, state: CheckState) {
 }
 
 @Composable
-private fun ControlButton(label: String, contentColor: Color, onClick: () -> Unit) {
+private fun ControlButton(
+    label: String,
+    contentColor: Color,
+    palette: Palette,
+    onClick: () -> Unit,
+) {
     OutlinedButton(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().height(52.dp),
         shape = RoundedCornerShape(8.dp),
-        border = BorderStroke(1.dp, Hairline),
+        border = BorderStroke(1.dp, palette.hairline),
         colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = SurfaceMuted,
+            containerColor = palette.surfaceMuted,
             contentColor = contentColor,
         ),
     ) {
