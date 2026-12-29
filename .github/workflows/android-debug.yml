@@ -50,10 +50,11 @@ jobs:
           } > BUILD_INFO.txt
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-256 digest" >> BUILD_INFO.txt || true
           cat BUILD_INFO.txt
-          cp "$APK" "tanto-spike-${GITHUB_REF_NAME}-${GITHUB_SHA::7}-${GITHUB_RUN_NUMBER}.apk"
+          SAFE_REF=$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')
+          cp "$APK" "tanto-spike-${SAFE_REF}-${GITHUB_SHA::7}-${GITHUB_RUN_NUMBER}.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: tanto-spike-${{ github.ref_name }}-${{ github.run_number }}
+          name: tanto-spike-${{ github.run_number }}
           path: |
             tanto-spike-*.apk
             BUILD_INFO.txt
