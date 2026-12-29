@@ -113,18 +113,16 @@ sed -i '/#define HAS_LOADER_32BIT/d' "$PROOT_SRC/src/arch.h"
 # precedence; without unbundling, PRoot extracts its embedded loader into
 # writable storage where W^X forbids exec. libandroid-shmem is NOT linked
 # (no PROOT_WITH_LIBANDROID_SHMEM): guest SysV shm is unsupported for now.
-make -C "$PROOT_SRC/src" -j"$(nproc)" \
+CPPFLAGS="-I$TALLOC_SRC" CFLAGS="-O2 -fPIE" LDFLAGS="-pie -L$WORK -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" make -C "$PROOT_SRC/src" -j"$(nproc)" V=1 \
   CC="$CC" \
   STRIP="$TOOLCHAIN/llvm-strip" \
   OBJCOPY="$TOOLCHAIN/llvm-objcopy" \
   OBJDUMP="$TOOLCHAIN/llvm-objdump" \
   PROOT_UNBUNDLE_LOADER=/nonexistent/tanto-proot \
-  CPPFLAGS="-DPROOT_UNBUNDLE_LOADER=\\"/nonexistent/tanto-proot\\" -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -DARG_MAX=131072 -DVERSION=\\\"$PROOT_VERSION\\\" -I$TALLOC_SRC" \
-  CFLAGS="-O2 -Wall -Wextra -fPIE" \
-  LDFLAGS="-pie -L$WORK -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-  proot loader/loader
+    VERSION="$PROOT_VERSION" \
+    proot loader/loader
 
-install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
+if "$TOOLCHAIN/llvm-nm" "$PROOT_SRC/src/proot" | grep -q '_binary_loader'; then echo "embedded loader symbols present despite PROOT_UNBUNDLE_LOADER"; exit 1; fi; install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
 install -m 0755 "$PROOT_SRC/src/loader/loader" "$OUT/libproot-loader.so"
 "$TOOLCHAIN/llvm-strip" "$OUT/libproot.so" "$OUT/libproot-loader.so"
 # Fail closed: both outputs must exist and be non-empty. A green
