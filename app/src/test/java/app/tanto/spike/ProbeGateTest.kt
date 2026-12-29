@@ -14,6 +14,8 @@ class ProbeGateTest {
     @Test fun batteryFailOverDoubleBaseline() {
         assertTrue(ProbeGate.batteryFail(2.1, 1.0))
         assertFalse(ProbeGate.batteryFail(2.0, 1.0))
-        assertFalse(ProbeGate.batteryFail(5.0, 0.0))
+        // Zero baseline is inconclusive = fail, never a pass.
+        assertTrue(ProbeGate.batteryFail(5.0, 0.0))
+        assertTrue(ProbeGate.batteryFail(0.0, 0.0))
     }
 }

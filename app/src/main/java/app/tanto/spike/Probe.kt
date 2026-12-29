@@ -7,6 +7,7 @@ import android.os.BatteryManager
 import android.os.Build
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 // Slice 0 throwaway probe: W^X exec paths + battery snapshot.
 // Gates pre-registered in docs/SLICE0_PROBE.md. No unverified PRoot
@@ -26,9 +27,21 @@ object Probe {
 
     private fun run(label: String, cmd: List<String>): String = try {
         val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
-        val out = p.inputStream.bufferedReader().readText().trim().take(500)
+        // Drain concurrently: readText() before waitFor blocks past the
+        // timeout if the child hangs without closing stdout.
+        val buf = StringBuilder()
+        val drain = thread(isDaemon = true) {
+            try {
+                p.inputStream.bufferedReader().forEachLine { line ->
+                    synchronized(buf) { if (buf.length < 500) buf.append(line).append('\n') }
+                }
+            } catch (_: Exception) { /* stream closed on destroy */ }
+        }
         val done = p.waitFor(10, TimeUnit.SECONDS)
-        if (!done) { p.destroyForcibly(); "$label: TIMEOUT out=$out" }
+        if (!done) p.destroyForcibly()
+        drain.join(2000)
+        val out = synchronized(buf) { buf.toString() }.trim().take(500)
+        if (!done) "$label: TIMEOUT out=$out"
         else "$label: exit=${p.exitValue()} out=$out"
     } catch (e: Exception) {
         "$label: EXCEPTION ${e.javaClass.simpleName}: ${e.message}"
@@ -74,6 +87,8 @@ object ProbeGate {
     fun phantomPass(aliveAt15: Int, aliveAt60: Int, spawned: Int): Boolean =
         spawned > 0 && aliveAt15 == spawned && aliveAt60 == spawned
 
+    // Zero/negative baseline is inconclusive, counted as fail: with no
+    // Operit drain measured, any Tanto drain would otherwise pass.
     fun batteryFail(tantoPctPerHour: Double, operitPctPerHour: Double): Boolean =
-        operitPctPerHour > 0 && tantoPctPerHour > 2.0 * operitPctPerHour
+        operitPctPerHour <= 0 || tantoPctPerHour > 2.0 * operitPctPerHour
 }
