@@ -1,0 +1,201 @@
+package app.tanto.spike
+
+import java.io.File
+
+// Slice 2 supervisor core: pure policy + state machine. No Android
+// imports, so every gate here is unit-tested on the JVM. The Android
+// shell (SupervisorService / BootReceiver / UI) only executes the
+// decisions made here; it never invents its own transitions.
+//
+// Production contract (docs/SLICE2_SUPERVISOR.md):
+//  - desiredRunning is persisted intent, separate from observed state.
+//    It survives process kill, swipe, reboot, and install-over; only an
+//    explicit user stop clears it. Terminal failure does NOT clear it,
+//    so boot / explicit start can retry a transient cause.
+//  - Every path lands in a named state; there is no wedged state.
+//  - Restart backoff doubles 1s -> 60s cap; a stable run resets it.
+//  - Wake/wifi locks are held only while actively supervising.
+
+enum class SupervisorState { IDLE, STARTING, RUNNING, BACKOFF, STOPPING, FAILED }
+
+enum class ChildKind { PROOT, PLACEHOLDER_SHELL, NONE }
+
+data class SupervisorSnapshot(
+    val desiredRunning: Boolean = false,
+    val state: SupervisorState = SupervisorState.IDLE,
+    val childKind: ChildKind = ChildKind.NONE,
+    val childPid: Long = -1,
+    val restartCount: Int = 0,
+    val consecutiveFailures: Int = 0,
+    val lastExitCode: Int? = null,
+    val lastExitAtMs: Long = 0,
+    val lastExitInfoTsMs: Long = 0,
+    val updatedAtMs: Long = 0,
+    val detail: String = "",
+) {
+    // Single-line status for UI / notification. Color is never the only
+    // signal: state and desired intent are both spelled out.
+    fun statusLine(): String =
+        "state=$state desired=${if (desiredRunning) "running" else "stopped"} " +
+            "child=$childKind pid=$childPid restarts=$restartCount " +
+            "failures=$consecutiveFailures lastExit=${lastExitCode ?: "-"}"
+}
+
+object SupervisorPolicy {
+    const val BACKOFF_BASE_MS = 1_000L
+    const val BACKOFF_CAP_MS = 60_000L
+    // A child that stays up this long is a stable run: the next exit
+    // restarts the backoff ladder from the base instead of escalating.
+    const val STABLE_RUN_MS = 60_000L
+    // Spawn/exit failures in a row before FAILED (terminal). Terminal
+    // releases locks and stops the service; desiredRunning stays set.
+    const val MAX_CONSECUTIVE_FAILURES = 10
+    const val STOP_GRACE_MS = 5_000L
+
+    // 1s, 2s, 4s, ... capped at 60s. attempt is 0-based consecutive
+    // failures already seen; negative input clamps to the base.
+    fun backoffMs(attempt: Int): Long {
+        if (attempt <= 0) return BACKOFF_BASE_MS
+        var delay = BACKOFF_BASE_MS
+        repeat(attempt) {
+            delay = minOf(BACKOFF_CAP_MS, delay * 2)
+            if (delay == BACKOFF_CAP_MS) return BACKOFF_CAP_MS
+        }
+        return delay
+    }
+
+    fun isStableRun(startedAtMs: Long, exitedAtMs: Long): Boolean =
+        startedAtMs > 0 && exitedAtMs - startedAtMs >= STABLE_RUN_MS
+
+    // Locks follow observed supervision, never desired intent alone:
+    // IDLE / STOPPING / FAILED must hold nothing, so a terminal or
+    // stopped supervisor can never drain the battery holding locks.
+    fun locksHeld(state: SupervisorState): Boolean = when (state) {
+        SupervisorState.STARTING,
+        SupervisorState.RUNNING,
+        SupervisorState.BACKOFF -> true
+        SupervisorState.IDLE,
+        SupervisorState.STOPPING,
+        SupervisorState.FAILED -> false
+    }
+
+    enum class ExitAction { RESTART_AFTER_BACKOFF, TERMINAL_FAILURE, STAY_STOPPED }
+
+    // Decide what a child exit (or spawn failure) means. Explicit stop
+    // always wins; desired intent drives restart; the failure cap is
+    // the only terminal path.
+    fun onChildExit(
+        desiredRunning: Boolean,
+        stopping: Boolean,
+        consecutiveFailuresAfterThisExit: Int,
+    ): ExitAction = when {
+        stopping || !desiredRunning -> ExitAction.STAY_STOPPED
+        consecutiveFailuresAfterThisExit >= MAX_CONSECUTIVE_FAILURES ->
+            ExitAction.TERMINAL_FAILURE
+        else -> ExitAction.RESTART_AFTER_BACKOFF
+    }
+
+    // Legal observed-state transitions. Anything else is a bug and is
+    // refused (logged by the caller) rather than silently wedging.
+    private val legal: Map<SupervisorState, Set<SupervisorState>> = mapOf(
+        SupervisorState.IDLE to setOf(
+            SupervisorState.STARTING, SupervisorState.IDLE,
+        ),
+        SupervisorState.STARTING to setOf(
+            SupervisorState.RUNNING, SupervisorState.BACKOFF,
+            SupervisorState.STOPPING, SupervisorState.FAILED,
+            SupervisorState.IDLE,
+        ),
+        SupervisorState.RUNNING to setOf(
+            SupervisorState.BACKOFF, SupervisorState.STOPPING,
+            SupervisorState.FAILED, SupervisorState.STARTING,
+            SupervisorState.IDLE,
+        ),
+        SupervisorState.BACKOFF to setOf(
+            SupervisorState.STARTING, SupervisorState.STOPPING,
+            SupervisorState.FAILED, SupervisorState.IDLE,
+        ),
+        SupervisorState.STOPPING to setOf(
+            SupervisorState.IDLE, SupervisorState.STARTING,
+        ),
+        SupervisorState.FAILED to setOf(
+            SupervisorState.STARTING, SupervisorState.IDLE,
+        ),
+    )
+
+    fun canTransition(from: SupervisorState, to: SupervisorState): Boolean =
+        to in (legal[from] ?: emptySet())
+
+    // Recovery after process death: whatever was persisted, a fresh
+    // process with no child can only honestly claim IDLE (not desired)
+    // or STARTING (desired, about to respawn). Never resurrect RUNNING
+    // for a child this process does not own.
+    fun recoveredState(persisted: SupervisorSnapshot): SupervisorState =
+        if (persisted.desiredRunning) SupervisorState.STARTING
+        else SupervisorState.IDLE
+}
+
+// What to spawn. PRoot slot wins when the pinned binary is present in
+// nativeLibraryDir (the only W^X-safe exec location; Slice 3 ships it).
+// Until then a placeholder shell proves supervision end to end. The
+// placeholder execs sleep so the supervised pid IS the sleeper: no
+// orphaned grandchild when the supervisor kills the child.
+data class ChildSpec(
+    val kind: ChildKind,
+    val argv: List<String>,
+    val env: Map<String, String>,
+)
+
+object ChildResolver {
+    const val PROOT_NAME = "libproot.so"
+    const val PROOT_LOADER_NAME = "libproot-loader.so"
+
+    fun resolve(nativeLibDir: File, tmpDir: File): ChildSpec {
+        val proot = File(nativeLibDir, PROOT_NAME)
+        if (proot.isFile) {
+            val env = mutableMapOf(
+                "PROOT_TMP_DIR" to tmpDir.absolutePath,
+                "TMPDIR" to tmpDir.absolutePath,
+            )
+            // Embedded-loader extraction is W^X-dead; point PRoot at
+            // the shipped loader when the pin provides one.
+            val loader = File(nativeLibDir, PROOT_LOADER_NAME)
+            if (loader.isFile) env["PROOT_LOADER"] = loader.absolutePath
+            // Placeholder guest until Slice 3 rootfs: host root, system
+            // sleep. Proves PRoot child supervision, nothing more.
+            return ChildSpec(
+                kind = ChildKind.PROOT,
+                argv = listOf(
+                    proot.absolutePath, "-r", "/", "--",
+                    "/system/bin/sleep", "86400",
+                ),
+                env = env,
+            )
+        }
+        return ChildSpec(
+            kind = ChildKind.PLACEHOLDER_SHELL,
+            argv = listOf(
+                "/system/bin/sh", "-c",
+                "echo tanto-supervisor-placeholder-ready; exec /system/bin/sleep 86400",
+            ),
+            env = mapOf("TMPDIR" to tmpDir.absolutePath),
+        )
+    }
+}
+
+// Log redaction: supervisor lines carry no secrets by construction, but
+// drained child output is untrusted text. Scrub obvious credential
+// shapes before anything reaches the durable log.
+object LogRedactor {
+    private val patterns = listOf(
+        Regex("(?i)(bearer)\\s+\\S+"),
+        Regex("(?i)\\b(token|password|passwd|secret|api[_-]?key|authorization)\\s*[:=]\\s*\\S+"),
+    )
+
+    fun redact(line: String): String {
+        var out = line
+        out = patterns[0].replace(out) { "${it.groupValues[1]} [redacted]" }
+        out = patterns[1].replace(out) { "${it.groupValues[1]}=[redacted]" }
+        return out
+    }
+}
