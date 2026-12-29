@@ -119,7 +119,7 @@ make -C "$PROOT_SRC/src" -j"$(nproc)" \
   OBJCOPY="$TOOLCHAIN/llvm-objcopy" \
   OBJDUMP="$TOOLCHAIN/llvm-objdump" \
   PROOT_UNBUNDLE_LOADER=/nonexistent/tanto-proot \
-  CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -DARG_MAX=131072 -DVERSION=\\\"$PROOT_VERSION\\\" -I$TALLOC_SRC" \
+  CPPFLAGS="-DPROOT_UNBUNDLE_LOADER=\\"/nonexistent/tanto-proot\\" -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -DARG_MAX=131072 -DVERSION=\\\"$PROOT_VERSION\\\" -I$TALLOC_SRC" \
   CFLAGS="-O2 -Wall -Wextra -fPIE" \
   LDFLAGS="-pie -L$WORK -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
   proot loader/loader
