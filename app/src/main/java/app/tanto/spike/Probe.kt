@@ -25,8 +25,14 @@ object Probe {
         "device: ${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE} " +
             "sdk=${Build.VERSION.SDK_INT} fingerprint=${Build.FINGERPRINT}"
 
-    private fun run(label: String, cmd: List<String>): String = try {
-        val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+    private fun run(
+        label: String,
+        cmd: List<String>,
+        env: Map<String, String> = emptyMap(),
+    ): String = try {
+        val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+        pb.environment().putAll(env)
+        val p = pb.start()
         // Drain concurrently: readText() before waitFor blocks past the
         // timeout if the child hangs without closing stdout.
         val buf = StringBuilder()
@@ -68,12 +74,25 @@ object Probe {
         // Gate 3: system child + SELinux context.
         lines += run("system-sh", listOf("/system/bin/sh", "-c", "id; id -Z; uname -a"))
         // Gate 2: pinned PRoot from nativeLibraryDir (W^X-safe slot).
-        val proot = File(ctx.applicationInfo.nativeLibraryDir, "libproot.so")
-        if (!proot.exists()) {
-            lines += "proot: MISSING at ${proot.absolutePath} (gate FAIL until pinned binary bundled)"
+        // Built in CI from pinned source (docs/PINNED_PROOT.md); the ELF
+        // loader must ship beside it and be named via PROOT_LOADER, since
+        // PRoot's embedded-loader extraction lands in writable storage
+        // where W^X forbids exec.
+        val nativeDir = ctx.applicationInfo.nativeLibraryDir
+        val proot = File(nativeDir, "libproot.so")
+        val loader = File(nativeDir, "libproot-loader.so")
+        if (!proot.exists() || !loader.exists()) {
+            lines += "proot: MISSING proot=${proot.exists()} loader=${loader.exists()} " +
+                "at $nativeDir (gate FAIL until pinned binary bundled)"
         } else {
-            lines += run("proot-version", listOf(proot.absolutePath, "--version"))
-            lines += run("proot-child", listOf(proot.absolutePath, "-r", "/", "--", "/system/bin/id"))
+            lines += "proot: bytes=${proot.length()} loaderBytes=${loader.length()}"
+            val env = mapOf("PROOT_LOADER" to loader.absolutePath)
+            lines += run("proot-version", listOf(proot.absolutePath, "--version"), env)
+            lines += run(
+                "proot-child",
+                listOf(proot.absolutePath, "-r", "/", "--", "/system/bin/id"),
+                env,
+            )
         }
         lines += batteryLine(ctx)
         val log = lines.joinToString("\n")
