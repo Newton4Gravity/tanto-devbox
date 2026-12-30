@@ -250,6 +250,55 @@ private object WxProbeRun {
     }
 }
 
+// Owner of in-flight Slice 3 pack work, held outside the composition
+// for the same reason as WxProbeRun: Activity recreation must not
+// re-enable Download while a fetch/install/bootstrap is running, and
+// a recreated screen re-reads the last result. One operation at a
+// time; the CAS is the serialization guard.
+private object PackRun {
+    private val inFlight = AtomicBoolean(false)
+    var running by mutableStateOf(false)
+        private set
+    var message by mutableStateOf("pack: not checked yet")
+
+    fun statusLine(ctx: Context): String = try {
+        val layout = PackLayout(ctx.filesDir)
+        val status = UbuntuPackInstaller(layout).status()
+        val bootstrap = BootstrapRunner(
+            layout, File(ctx.applicationInfo.nativeLibraryDir),
+        ).isDone()
+        "${status.statusLine()} bootstrapDone=$bootstrap"
+    } catch (e: Exception) {
+        "pack status failed: ${e.javaClass.simpleName}: ${e.message}"
+    }
+
+    fun refresh(ctx: Context) {
+        if (!running) message = statusLine(ctx)
+    }
+
+    fun run(ctx: Context, label: String, op: (PackLayout) -> String) {
+        if (!inFlight.compareAndSet(false, true)) return
+        running = true
+        message = "$label running..."
+        val appCtx = ctx.applicationContext
+        thread {
+            try {
+                val layout = PackLayout(appCtx.filesDir)
+                val result = op(layout)
+                message = "$label ok: $result\n${statusLine(appCtx)}"
+                WxProbeRun.log = message
+            } catch (e: Exception) {
+                message = "$label failed: ${e.javaClass.simpleName}: ${e.message}" +
+                    "\n${statusLine(appCtx)}"
+                WxProbeRun.log = message
+            } finally {
+                running = false
+                inFlight.set(false)
+            }
+        }
+    }
+}
+
 @Composable
 private fun SpikeScreen(palette: Palette) {
     val ctx = LocalContext.current
@@ -282,6 +331,8 @@ private fun SpikeScreen(palette: Palette) {
         supervisorStatus =
             SupervisorStore.inFilesDir(ctx.filesDir).load().statusLine()
     }
+    // Slice 3 pack status on first composition (read-only check).
+    LaunchedEffect(Unit) { PackRun.refresh(ctx) }
 
     val (statusText, statusColor) = when {
         running -> "RUNNING" to palette.amber
@@ -427,6 +478,59 @@ private fun SpikeScreen(palette: Palette) {
                             )
                         )
                     }
+                }
+            }
+        }
+
+        // Slice 3 Ubuntu pack: pinned size is shown before any fetch;
+        // download is resumable + hash-verified, install is an atomic
+        // swap with rollback, bootstrap is its own child (not daemon).
+        ProbeCard(palette) {
+            SectionLabel("UBUNTU PACK · SLICE 3", palette)
+            Spacer(Modifier.height(8.dp))
+            val pin = UbuntuPackPin.MANIFEST
+            Text(
+                "${pin.id}\n${pin.sizeLabel()} · sha256 ${pin.sha256.take(16)}...\n" +
+                    PackRun.message,
+                color = palette.ink,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            Spacer(Modifier.height(12.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                ControlButton(
+                    if (PackRun.running) "Pack work running..."
+                    else "Download (${pin.sizeLabel()}) + install Ubuntu",
+                    palette.ink, palette,
+                ) {
+                    copied = false
+                    PackRun.run(ctx, "download+install") { layout ->
+                        val installer = UbuntuPackInstaller(layout)
+                        installer.download { done, total ->
+                            PackRun.message =
+                                "downloading $done/$total bytes (resumable)"
+                        }
+                        installer.install().statusLine()
+                    }
+                }
+                ControlButton("Run bootstrap child", palette.ink, palette) {
+                    copied = false
+                    PackRun.run(ctx, "bootstrap") { layout ->
+                        val result = BootstrapRunner(
+                            layout, File(ctx.applicationInfo.nativeLibraryDir),
+                        ).run()
+                        "${result.statusLine()}\n${result.outputTail}"
+                    }
+                }
+                ControlButton("Rollback rootfs", palette.amber, palette) {
+                    copied = false
+                    PackRun.run(ctx, "rollback") { layout ->
+                        UbuntuPackInstaller(layout).rollback().statusLine()
+                    }
+                }
+                ControlButton("Refresh pack status", palette.ink, palette) {
+                    PackRun.refresh(ctx)
                 }
             }
         }

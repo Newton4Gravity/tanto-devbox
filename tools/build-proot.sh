@@ -23,7 +23,7 @@ TOOLCHAIN="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CC="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang"
 for tool in "$CC" "$TOOLCHAIN/llvm-ar" "$TOOLCHAIN/llvm-strip" \
             "$TOOLCHAIN/llvm-objcopy" "$TOOLCHAIN/llvm-objdump" \
-            "$TOOLCHAIN/llvm-readelf"; do
+            "$TOOLCHAIN/llvm-readelf" "$TOOLCHAIN/llvm-nm"; do
   [ -x "$tool" ] || { echo "missing NDK tool: $tool (NDK $NDK_VERSION expected)"; exit 1; }
 done
 echo "NDK: $NDK_HOME"
@@ -49,6 +49,7 @@ cat > "$TALLOC_SRC/replace.h" <<'EOF'
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <stdbool.h>
 #include <errno.h>
@@ -77,10 +78,26 @@ cat > "$TALLOC_SRC/replace.h" <<'EOF'
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #endif
 #define HAVE_CONSTRUCTOR_ATTRIBUTE 1
+/* talloc 2.6.0 calls memset_explicit() unconditionally, but bionic
+ * only declares/exports it from API 34 and we target API 29
+ * (minSdk): the 2026-12-29 CI run failed here and the failure was
+ * hidden by a pipe without pipefail (false-green, PRoot missing
+ * from the APK). Polyfill with memset + compiler barrier, the same
+ * shape as bionic's own implementation, so no API-34 symbol is
+ * referenced. */
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ < 34
+static inline void *memset_explicit(void *dst, int ch, size_t n) {
+  void *result = memset(dst, ch, n);
+  __asm__ __volatile__("" : : "r"(dst) : "memory");
+  return result;
+}
+#endif
 #endif
 EOF
+# -Werror=implicit-function-declaration: a missing libc declaration
+# (like memset_explicit above) must fail the build, never warn-and-link.
 "$CC" -c "$TALLOC_SRC/talloc.c" -o "$WORK/talloc.o" -I"$TALLOC_SRC" \
-  -fPIC -O2 -Wall -std=gnu99 \
+  -fPIC -O2 -Wall -std=gnu99 -Werror=implicit-function-declaration \
   -DHAVE_STDARG_H=1 -DHAVE_VA_COPY=1 -DHAVE_UNISTD_H=1 -DHAVE_INTPTR_T=1
 "$TOOLCHAIN/llvm-ar" rcs "$WORK/libtalloc.a" "$WORK/talloc.o"
 
@@ -96,20 +113,28 @@ sed -i '/#define HAS_LOADER_32BIT/d' "$PROOT_SRC/src/arch.h"
 # precedence; without unbundling, PRoot extracts its embedded loader into
 # writable storage where W^X forbids exec. libandroid-shmem is NOT linked
 # (no PROOT_WITH_LIBANDROID_SHMEM): guest SysV shm is unsupported for now.
-make -C "$PROOT_SRC/src" -j"$(nproc)" \
+CPPFLAGS="-I$TALLOC_SRC" CFLAGS="-O2 -fPIE" LDFLAGS="-pie -L$WORK -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" make -C "$PROOT_SRC/src" -j"$(nproc)" V=1 \
   CC="$CC" \
   STRIP="$TOOLCHAIN/llvm-strip" \
   OBJCOPY="$TOOLCHAIN/llvm-objcopy" \
   OBJDUMP="$TOOLCHAIN/llvm-objdump" \
   PROOT_UNBUNDLE_LOADER=/nonexistent/tanto-proot \
-  CPPFLAGS="-D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -I. -DARG_MAX=131072 -DVERSION=\\\"$PROOT_VERSION\\\" -I$TALLOC_SRC" \
-  CFLAGS="-O2 -Wall -Wextra -fPIE" \
-  LDFLAGS="-pie -L$WORK -ltalloc -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384" \
-  proot loader/loader
+    VERSION="$PROOT_VERSION" \
+    proot loader/loader
 
-install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
+if "$TOOLCHAIN/llvm-nm" "$PROOT_SRC/src/proot" | grep -q '_binary_loader'; then echo "embedded loader symbols present despite PROOT_UNBUNDLE_LOADER"; exit 1; fi; install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
 install -m 0755 "$PROOT_SRC/src/loader/loader" "$OUT/libproot-loader.so"
 "$TOOLCHAIN/llvm-strip" "$OUT/libproot.so" "$OUT/libproot-loader.so"
+# Fail closed: both outputs must exist and be non-empty. A green
+# build without PRoot bundled is the exact false-green this guards.
+for f in "$OUT/libproot.so" "$OUT/libproot-loader.so"; do
+  [ -s "$f" ] || { echo "missing or empty PRoot output: $f"; exit 1; }
+done
+# No reference to the API-34 memset_explicit may survive the polyfill.
+if "$TOOLCHAIN/llvm-nm" -u "$OUT/libproot.so" | grep -q 'memset_explicit'; then
+  echo "libproot.so references memset_explicit (API 34) but minSdk is $ANDROID_API"
+  exit 1
+fi
 
 # --- verify: arch, 16 KB LOAD alignment, hashes for BUILD_INFO ---
 for f in "$OUT/libproot.so" "$OUT/libproot-loader.so"; do

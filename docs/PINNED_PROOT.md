@@ -49,46 +49,44 @@ security boundary — broker/policy stay outside it.
   they stay inside the APK and gate 2 cannot exec them.
   `abiFilters = arm64-v8a` only.
 
-## BLOCKER: workflow edit cannot go through the connector
+## False-green postmortem (2026-12-29, PR #5)
 
-The GitHub App has no `workflows` permission (403), so this PR contains
-everything except the CI step. Apply this exact diff to
-`.github/workflows/android-debug.yml` via the signed-in browser
-(after `setup-gradle`, before the keystore step), then CI builds PRoot
-on every run:
+CI run 17 was green with NO PRoot in the APK. Chain: talloc 2.6.0
+calls `memset_explicit()` unconditionally, but bionic only
+declares/exports it from API 34 and the build targets API 29
+(minSdk), so talloc failed to compile; `bash tools/build-proot.sh |
+tee` without `pipefail` reported tee's exit 0; the BUILD_INFO
+`sha256sum ... | sed` pipeline likewise hid the missing
+`libproot.so`/`libproot-loader.so`; the PRoot-less APK uploaded.
 
-```diff
-       - uses: gradle/actions/setup-gradle@v4
-         with:
-           gradle-version: '8.9'
-+      - name: Build pinned PRoot (arm64-v8a)
-+        run: |
-+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-+            "ndk;27.2.12479018" >/dev/null
-+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-+          bash tools/build-proot.sh | tee proot-build.log
-       - name: Decode signing keystore (same-repo only)
-```
+Fixes, all fail-closed:
 
-And append the PRoot hashes to BUILD_INFO (in the existing
-`BUILD_INFO + fingerprint` step, right after the `} > BUILD_INFO.txt`
-line):
+- `tools/build-proot.sh`: `memset_explicit` polyfill (memset +
+  compiler barrier, bionic's own shape) in the `replace.h` shim for
+  API < 34; `-Werror=implicit-function-declaration` on the talloc
+  compile; post-build assertions that both outputs exist/non-empty
+  and `libproot.so` has no undefined `memset_explicit` reference.
+- Workflow: every run block starts `set -euo pipefail`; PRoot step
+  asserts both staged libs; BUILD_INFO asserts both
+  `lib/arm64-v8a/libproot*.so` entries are inside the APK before
+  hashing; `upload-artifact` uses `if-no-files-found: error`.
+- Signing: `apksigner verify` failure fails the job (no `|| true`).
+  With the secret keystore set, the cert SHA-256 must match the
+  pinned repo variable `TANTO_EXPECTED_CERT_SHA256` (public value,
+  owner sets it with the keystore secret) or CI fails. Without a
+  secret, builds stay ephemeral but BUILD_INFO records
+  `signing=ephemeral-unpinned` and CI warns install-over is NOT
+  guaranteed. Partial signing secrets fail instead of falling back.
 
-```diff
-           } > BUILD_INFO.txt
-+          sha256sum app/src/main/jniLibs/arm64-v8a/libproot.so \
-+            app/src/main/jniLibs/arm64-v8a/libproot-loader.so \
-+            | sed 's|.*/||' >> BUILD_INFO.txt
-```
+Note: workflow-file edits cannot go through the GitHub connector
+(no `workflows` permission); they land via the signed-in browser.
 
-Until that edit lands, CI stays green but the APK still has no PRoot
-and gate 2 reports MISSING — that is expected, not a pass.
+## Verify
 
-## Verify after workflow edit + merge
-
-1. CI log: both `sha256sum -c` OK, LOAD alignment `0x4000`, hashes in
-   BUILD_INFO; APK contains `lib/arm64-v8a/libproot.so` and
-   `lib/arm64-v8a/libproot-loader.so`.
+1. CI log: both `sha256sum -c` OK, LOAD alignment `0x4000`, hashes
+   and `signing=`/`cert_sha256=` in BUILD_INFO; APK contains
+   `lib/arm64-v8a/libproot.so` and
+   `lib/arm64-v8a/libproot-loader.so` (asserted in CI).
 2. On device: probe log shows `proot: bytes=… loaderBytes=…`,
    `proot-version: exit=0` printing `5.1.107.106`, and
    `proot-child: exit=0` with uid. Anything else = gate 2 FAIL,
