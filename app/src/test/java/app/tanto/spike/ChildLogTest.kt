@@ -109,6 +109,33 @@ class ChildLogTest {
         assertEquals("normal", auth.sanitize("normal"))
     }
 
+    @Test fun pemAfterBareKeyEntersSuppressionNotPendingValue() {
+        // Regression: "private_key=" sets pendingSecretValue; the
+        // PEM BEGIN on the next line must start PEM suppression,
+        // not be consumed as the pending value while the base64
+        // body leaks through unredacted.
+        for (bareKey in listOf("private_key=", "token=")) {
+            val sanitizer = ChildLogSanitizer()
+            val out = listOf(
+                bareKey,
+                "-----BEGIN PRIVATE KEY-----",
+                "MIIEowIBAAKCAQEA" + secret,
+                "morebase64materialhere",
+                "-----END PRIVATE KEY-----",
+                "daemon ready",
+            ).mapNotNull { sanitizer.sanitize(it) }
+            assertEquals(
+                listOf(
+                    bareKey,
+                    "[redacted private key block]",
+                    "daemon ready",
+                ),
+                out,
+            )
+            assertFalse(out.any { it.contains(secret) })
+        }
+    }
+
     @Test fun blankLinesDroppedAndTruncationMarkedWithinCap() {
         val sanitizer = ChildLogSanitizer()
         assertNull(sanitizer.sanitize("   "))
@@ -180,6 +207,9 @@ class ChildLogTest {
     // ---- ChildLogRateLimiter ----
 
     @Test fun rateLimiterDropsFloodAndReportsOnce() {
+        // Timestamps are monotonic elapsed time (the service
+        // passes SystemClock.elapsedRealtime), never wall clock,
+        // so a clock correction cannot hold a window open.
         val limiter = ChildLogRateLimiter(maxLines = 3, windowMs = 1_000)
         assertTrue(limiter.tryEmit(0).emit)
         assertTrue(limiter.tryEmit(0).emit)

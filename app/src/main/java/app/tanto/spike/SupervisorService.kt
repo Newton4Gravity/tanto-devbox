@@ -14,6 +14,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -620,8 +621,12 @@ class SupervisorService : Service() {
                 BoundedChildLines.read(proc.inputStream) { raw, truncated ->
                     val line = sanitizer.sanitize(raw, truncated)
                     if (line != null && proc === child) {
-                        val decision =
-                            limiter.tryEmit(System.currentTimeMillis())
+                        // Monotonic clock: a wall-clock correction
+                        // must not hold a full rate-limit window
+                        // open and suppress child logs.
+                        val decision = limiter.tryEmit(
+                            SystemClock.elapsedRealtime(),
+                        )
                         if (decision.droppedToReport > 0) {
                             store.log(
                                 "child",

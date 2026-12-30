@@ -97,17 +97,22 @@ class ChildLogSanitizer {
             return null
         }
         if (line.isEmpty()) return null
-        if (pendingSecretValue) {
-            pendingSecretValue = false
-            return "[redacted]"
-        }
+        // PEM detection before pending-secret consumption: a bare
+        // "private_key=" followed by a PEM block must enter PEM
+        // suppression, not consume only the BEGIN line as the
+        // pending value and leak the base64 body that follows.
         if (PEM_BEGIN.containsMatchIn(line)) {
+            pendingSecretValue = false
             if (PEM_END.containsMatchIn(line)) {
                 return cap(LogRedactor.redact(line), truncatedBytes)
             }
             inPrivateKey = true
             privateKeyLines = 0
             return "[redacted private key block]"
+        }
+        if (pendingSecretValue) {
+            pendingSecretValue = false
+            return "[redacted]"
         }
         if (PENDING_SECRET_KEY.containsMatchIn(line)) {
             pendingSecretValue = true
@@ -143,6 +148,10 @@ class ChildLogSanitizer {
 // window rolls over or the stream ends, so the loss is visible
 // in the log instead of silent. Supervisor's own events do not
 // go through this limiter and can never be starved by the child.
+// Callers must pass a monotonic clock (SystemClock
+// .elapsedRealtime on Android), never wall-clock time: a
+// backwards clock correction would otherwise keep a full
+// window open and drop child output until the clock catches up.
 class ChildLogRateLimiter(
     private val maxLines: Int = MAX_LINES_PER_WINDOW,
     private val windowMs: Long = WINDOW_MS,
@@ -159,11 +168,15 @@ class ChildLogRateLimiter(
     }
 
     @Synchronized
-    fun tryEmit(nowMs: Long): Decision {
-        // A backwards clock stays in the current window.
-        if (windowStartMs < 0 || nowMs - windowStartMs >= windowMs) {
+    fun tryEmit(monotonicNowMs: Long): Decision {
+        // Monotonic time never runs backwards within a process;
+        // if it somehow does, staying in the current window is
+        // the fail-closed choice against a flooding child.
+        if (windowStartMs < 0 ||
+            monotonicNowMs - windowStartMs >= windowMs
+        ) {
             val report = droppedInWindow
-            windowStartMs = nowMs
+            windowStartMs = monotonicNowMs
             emittedInWindow = 1
             droppedInWindow = 0
             return Decision(emit = true, droppedToReport = report)
