@@ -25,7 +25,7 @@ BEFORE the on-device run; do not move them after seeing results.
    it (policy can tighten).
 2. **W^X native lib dir:** `libproot.so --version` from
    `nativeLibraryDir` exits 0, and a PRoot child
-   (`proot -r / -- /system/bin/id`) exits 0 printing uid.
+   (`proot -r / /system/bin/id`) exits 0 printing uid.
    FAIL if binary missing, exec denied, or child fails.
 3. **System child sanity:** `/system/bin/sh -c 'id; id -Z; uname -a'`
    exits 0; Android build fingerprint + SELinux context recorded.

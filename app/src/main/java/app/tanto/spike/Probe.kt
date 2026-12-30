@@ -90,7 +90,7 @@ object Probe {
             lines += run("proot-version", listOf(proot.absolutePath, "--version"), env)
             lines += run(
                 "proot-child",
-                listOf(proot.absolutePath, "-r", "/", "--", "/system/bin/id"),
+                listOf(proot.absolutePath, "-r", "/", "/system/bin/id"),
                 env,
             )
         }

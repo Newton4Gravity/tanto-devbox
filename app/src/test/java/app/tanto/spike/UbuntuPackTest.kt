@@ -400,9 +400,9 @@ class UbuntuPackTest {
         )) {
             assertTrue("missing bind $bind in ${cmd.argv}", cmd.argv.contains(bind))
         }
-        // Guest command rides after --, untouched.
-        val sep = cmd.argv.indexOf("--")
-        assertEquals(listOf("/bin/sh", "-c", "id"), cmd.argv.drop(sep + 1))
+        // Guest command follows PRoot options directly: no "--".
+        assertFalse(cmd.argv.contains("--"))
+        assertEquals(listOf("/bin/sh", "-c", "id"), cmd.argv.takeLast(3))
         assertEquals("/root", cmd.env["HOME"])
         assertEquals("/tmp", cmd.env["TMPDIR"])
         assertEquals("/data/app/files/state/tmp", cmd.env["PROOT_TMP_DIR"])

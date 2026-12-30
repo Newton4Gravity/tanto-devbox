@@ -98,7 +98,7 @@ object ProotArgv {
             "-b", "${paths.tmp.absolutePath}:$GUEST_TMP",
             "-b", "${paths.cache.absolutePath}:$GUEST_CACHE",
             "-w", GUEST_HOME,
-            "--",
+            // No "--" separator: guest command follows PRoot options directly.
         )
         argv += guestCommand
 

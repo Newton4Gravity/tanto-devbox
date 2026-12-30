@@ -98,8 +98,11 @@ class DaemonChildTest {
         }
         // Guest leader execs sleep: one guest process, no shell
         // grandchild left behind the supervised tree.
-        val sep = spec.argv.indexOf("--")
-        assertEquals(ChildResolver.GUEST_COMMAND, spec.argv.drop(sep + 1))
+        assertFalse(spec.argv.contains("--"))
+        assertEquals(
+            ChildResolver.GUEST_COMMAND,
+            spec.argv.takeLast(ChildResolver.GUEST_COMMAND.size),
+        )
         assertTrue(spec.argv.last().contains("exec /usr/bin/sleep"))
         // Loader + host scratch env, identical to bootstrap launch.
         assertEquals(
@@ -315,14 +318,14 @@ class DaemonChildTest {
         val rootfs = f.layout.rootfs.absolutePath
         val daemonCmdline = listOf(
             proot, "-0", "--kill-on-exit", "-r", rootfs,
-            "-b", "/dev", "--",
+            "-b", "/dev",
         ).plus(ChildResolver.GUEST_COMMAND).joinToString("\u0000")
         assertTrue(DaemonOrphan.matchesDaemon(daemonCmdline, proot, rootfs))
 
         // Bootstrap child: same PRoot + rootfs, different guest.
         val bootstrapCmdline = listOf(
             proot, "-0", "--kill-on-exit", "-r", rootfs,
-            "-b", "/dev", "--",
+            "-b", "/dev",
         ).plus(BootstrapScript.guestCommand()).joinToString("\u0000")
         assertFalse(DaemonOrphan.matchesDaemon(bootstrapCmdline, proot, rootfs))
 

@@ -37,7 +37,7 @@ the path Slice 3+ builds on.
   under `state/tmp`) when present, else placeholder shell
   (`/system/bin/sh` exec'ing `sleep`, so the supervised pid is the
   sleeper — no orphan grandchild). PRoot guest is a placeholder
-  (`-r / -- /system/bin/sleep`) until Slice 3 rootfs.
+  (`-r / /system/bin/sleep`) until Slice 3 rootfs.
 - **Restart:** backoff 1s doubling to a 60s cap; a ≥60s stable run
   resets the ladder. 10 consecutive failures = FAILED terminal.
 - **Locks:** partial wake lock + low-latency wifi lock held only in
