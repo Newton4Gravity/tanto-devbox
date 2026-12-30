@@ -77,9 +77,11 @@ On-device (manual, evidence = supervisor log tail + status line):
 
 ## Known limits
 
-- PRoot guest/rootfs is Slice 3; placeholder argv proves supervision
-  only. Killing PRoot is trusted to take its guest with it; process
-  -tree kill is revisited when the real daemon lands.
+- Superseded by Slice 4 (`docs/SLICE4_DAEMON.md`): the supervised
+  child is the PRoot daemon guest in the installed Ubuntu rootfs,
+  fail-closed on missing rootfs/bootstrap, with stop finalization
+  by deadline and recovery reconciliation. The placeholder child
+  above is historical.
 - `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` is sideload-appropriate;
   Play policy review needed if this ever ships via Play (specialUse
   FGS likewise).

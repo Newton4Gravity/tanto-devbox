@@ -122,7 +122,20 @@ CPPFLAGS="-I$TALLOC_SRC" CFLAGS="-O2 -fPIE" LDFLAGS="-pie -L$WORK -ltalloc -Wl,-
     VERSION="$PROOT_VERSION" \
     proot loader/loader
 
-if "$TOOLCHAIN/llvm-nm" "$PROOT_SRC/src/proot" | grep -q '_binary_loader'; then echo "embedded loader symbols present despite PROOT_UNBUNDLE_LOADER"; exit 1; fi; install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
+# Fail closed on nm itself: `llvm-nm | grep -q` in an if-condition
+# treats an nm error (unreadable/corrupt binary, no symbols) the
+# same as "pattern absent" and sails through. Capture first, check
+# nm's own exit, only then grep the captured output.
+NM_SYMBOLS="$WORK/proot-symbols.txt"
+if ! "$TOOLCHAIN/llvm-nm" "$PROOT_SRC/src/proot" > "$NM_SYMBOLS"; then
+  echo "llvm-nm failed on built proot; cannot verify embedded loader absence"
+  exit 1
+fi
+if grep -q '_binary_loader' "$NM_SYMBOLS"; then
+  echo "embedded loader symbols present despite PROOT_UNBUNDLE_LOADER"
+  exit 1
+fi
+install -m 0755 "$PROOT_SRC/src/proot" "$OUT/libproot.so"
 install -m 0755 "$PROOT_SRC/src/loader/loader" "$OUT/libproot-loader.so"
 "$TOOLCHAIN/llvm-strip" "$OUT/libproot.so" "$OUT/libproot-loader.so"
 # Fail closed: both outputs must exist and be non-empty. A green
@@ -131,7 +144,13 @@ for f in "$OUT/libproot.so" "$OUT/libproot-loader.so"; do
   [ -s "$f" ] || { echo "missing or empty PRoot output: $f"; exit 1; }
 done
 # No reference to the API-34 memset_explicit may survive the polyfill.
-if "$TOOLCHAIN/llvm-nm" -u "$OUT/libproot.so" | grep -q 'memset_explicit'; then
+# Same fail-closed shape as above: nm error != symbol absent.
+NM_UNDEFINED="$WORK/libproot-undefined.txt"
+if ! "$TOOLCHAIN/llvm-nm" -u "$OUT/libproot.so" > "$NM_UNDEFINED"; then
+  echo "llvm-nm -u failed on libproot.so; cannot verify memset_explicit absence"
+  exit 1
+fi
+if grep -q 'memset_explicit' "$NM_UNDEFINED"; then
   echo "libproot.so references memset_explicit (API 34) but minSdk is $ANDROID_API"
   exit 1
 fi

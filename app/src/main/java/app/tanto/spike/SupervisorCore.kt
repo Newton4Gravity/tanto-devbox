@@ -2,10 +2,11 @@ package app.tanto.spike
 
 import java.io.File
 
-// Slice 2 supervisor core: pure policy + state machine. No Android
-// imports, so every gate here is unit-tested on the JVM. The Android
-// shell (SupervisorService / BootReceiver / UI) only executes the
-// decisions made here; it never invents its own transitions.
+// Slice 2 supervisor core, Slice 4 daemon child: pure policy + state
+// machine. No Android imports, so every gate here is unit-tested on
+// the JVM. The Android shell (SupervisorService / BootReceiver / UI)
+// only executes the decisions made here; it never invents its own
+// transitions.
 //
 // Production contract (docs/SLICE2_SUPERVISOR.md):
 //  - desiredRunning is persisted intent, separate from observed state.
@@ -18,7 +19,15 @@ import java.io.File
 
 enum class SupervisorState { IDLE, STARTING, RUNNING, BACKOFF, STOPPING, FAILED }
 
-enum class ChildKind { PROOT, PLACEHOLDER_SHELL, NONE }
+enum class ChildKind {
+    PROOT,
+
+    // Legacy persisted value from Slice 2. Never spawned since
+    // Slice 4: a missing rootfs/bootstrap refuses instead of falling
+    // back to a host placeholder that would fake a running daemon.
+    PLACEHOLDER_SHELL,
+    NONE,
+}
 
 data class SupervisorSnapshot(
     val desiredRunning: Boolean = false,
@@ -35,10 +44,19 @@ data class SupervisorSnapshot(
 ) {
     // Single-line status for UI / notification. Color is never the only
     // signal: state and desired intent are both spelled out.
-    fun statusLine(): String =
-        "state=$state desired=${if (desiredRunning) "running" else "stopped"} " +
-            "child=$childKind pid=$childPid restarts=$restartCount " +
-            "failures=$consecutiveFailures lastExit=${lastExitCode ?: "-"}"
+    fun statusLine(): String {
+        val base =
+            "state=$state desired=${if (desiredRunning) "running" else "stopped"} " +
+                "child=$childKind pid=$childPid restarts=$restartCount " +
+                "failures=$consecutiveFailures lastExit=${lastExitCode ?: "-"}"
+        // A terminal/refusal reason must be visible where the state
+        // is, not only in the log tail.
+        return if (state == SupervisorState.FAILED && detail.isNotBlank()) {
+            "$base detail=$detail"
+        } else {
+            base
+        }
+    }
 }
 
 object SupervisorPolicy {
@@ -51,6 +69,11 @@ object SupervisorPolicy {
     // releases locks and stops the service; desiredRunning stays set.
     const val MAX_CONSECUTIVE_FAILURES = 10
     const val STOP_GRACE_MS = 5_000L
+
+    // Stop finalization deadline after the grace kill: even if the
+    // child-exit event is lost, STOPPING finalizes by this point
+    // instead of wedging (the exit event accelerates, never gates).
+    const val STOP_FINALIZE_MARGIN_MS = 5_000L
 
     // 1s, 2s, 4s, ... capped at 60s. attempt is 0-based consecutive
     // failures already seen; negative input clamps to the base.
@@ -133,53 +156,230 @@ object SupervisorPolicy {
     fun recoveredState(persisted: SupervisorSnapshot): SupervisorState =
         if (persisted.desiredRunning) SupervisorState.STARTING
         else SupervisorState.IDLE
+
+    // Full recovery reconciliation for a fresh process: observed
+    // state is re-derived, and no child pid/kind is claimed for a
+    // child this process does not own. Desired intent is preserved
+    // exactly; only an explicit stop clears it.
+    fun recoveredSnapshot(persisted: SupervisorSnapshot): SupervisorSnapshot =
+        persisted.copy(
+            state = recoveredState(persisted),
+            childKind = ChildKind.NONE,
+            childPid = -1,
+            detail = "recovered desired=${persisted.desiredRunning} " +
+                "persistedState=${persisted.state}",
+        )
+
+    enum class StartDecision {
+        SPAWN, ALREADY_ACTIVE, DEFER_UNTIL_STOP, REFUSE_NOT_DESIRED,
+    }
+
+    // Explicit START is an intent writer; RESUME / boot / sticky are
+    // nudges that may only ensure running iff already desired, so a
+    // queued resume can never resurrect after an explicit stop.
+    // [childActive] distinguishes a recovered STARTING (no child
+    // owned yet, must spawn) from a live spawn already in flight.
+    fun startDecision(
+        explicit: Boolean,
+        desiredRunning: Boolean,
+        state: SupervisorState,
+        childActive: Boolean,
+    ): StartDecision = when {
+        !explicit && !desiredRunning -> StartDecision.REFUSE_NOT_DESIRED
+        state == SupervisorState.RUNNING ||
+            state == SupervisorState.BACKOFF -> StartDecision.ALREADY_ACTIVE
+        state == SupervisorState.STARTING && childActive ->
+            StartDecision.ALREADY_ACTIVE
+        state == SupervisorState.STOPPING -> StartDecision.DEFER_UNTIL_STOP
+        else -> StartDecision.SPAWN
+    }
+
+    enum class StopDecision { FINALIZE_NOW, STOP_CHILD, ALREADY_STOPPING }
+
+    fun stopDecision(
+        state: SupervisorState,
+        hasLiveChild: Boolean,
+    ): StopDecision = when {
+        state == SupervisorState.STOPPING -> StopDecision.ALREADY_STOPPING
+        hasLiveChild -> StopDecision.STOP_CHILD
+        else -> StopDecision.FINALIZE_NOW
+    }
+
+    enum class AfterStop { RESTART_DEFERRED_START, SHUTDOWN }
+
+    // A start requested while STOPPING records desired intent; when
+    // the stop finalizes, that deferred start runs instead of the
+    // service shutting down and silently dropping it.
+    fun afterStopFinalized(desiredRunning: Boolean): AfterStop =
+        if (desiredRunning) AfterStop.RESTART_DEFERRED_START
+        else AfterStop.SHUTDOWN
 }
 
-// What to spawn. PRoot slot wins when the pinned binary is present in
-// nativeLibraryDir (the only W^X-safe exec location; Slice 3 ships it).
-// Until then a placeholder shell proves supervision end to end. The
-// placeholder execs sleep so the supervised pid IS the sleeper: no
-// orphaned grandchild when the supervisor kills the child.
+// What to spawn: the Slice 4 daemon child, and only that child.
+// The supervised process is the pinned PRoot running a long-lived
+// guest leader inside the installed Ubuntu rootfs, launched through
+// ProotArgv so daemon and bootstrap share binds/env and the argv
+// carries --kill-on-exit (leader exit SIGKILLs lingering tracees;
+// SIGKILL of the PRoot parent kills tracees via PTRACE_O_EXITKILL).
+// The guest shell execs sleep, so the guest leader IS the sleeper:
+// one supervised tree (PRoot tracer + guest leader), no shell
+// grandchild to orphan. A real daemon binary replaces the sleeper
+// in a later slice without changing supervision.
+//
+// Fail-closed: any missing piece (PRoot, loader, rootfs, pack
+// marker, pinned-pack match, guest binaries, bootstrap marker) is
+// a named refusal. There is deliberately no placeholder fallback:
+// a host shell reporting RUNNING while the Ubuntu daemon cannot
+// start would be a phantom success.
 data class ChildSpec(
     val kind: ChildKind,
     val argv: List<String>,
     val env: Map<String, String>,
 )
 
+sealed interface ChildResolution {
+    data class Ready(val spec: ChildSpec) : ChildResolution
+    data class Refused(val reason: String) : ChildResolution
+}
+
 object ChildResolver {
     const val PROOT_NAME = "libproot.so"
     const val PROOT_LOADER_NAME = "libproot-loader.so"
 
-    fun resolve(nativeLibDir: File, tmpDir: File): ChildSpec {
-        val proot = File(nativeLibDir, PROOT_NAME)
-        if (proot.isFile) {
-            val env = mutableMapOf(
-                "PROOT_TMP_DIR" to tmpDir.absolutePath,
-                "TMPDIR" to tmpDir.absolutePath,
-            )
-            // Embedded-loader extraction is W^X-dead; point PRoot at
-            // the shipped loader when the pin provides one.
-            val loader = File(nativeLibDir, PROOT_LOADER_NAME)
-            if (loader.isFile) env["PROOT_LOADER"] = loader.absolutePath
-            // Placeholder guest until Slice 3 rootfs: host root, system
-            // sleep. Proves PRoot child supervision, nothing more.
-            return ChildSpec(
-                kind = ChildKind.PROOT,
-                argv = listOf(
-                    proot.absolutePath, "-r", "/", "--",
-                    "/system/bin/sleep", "86400",
-                ),
-                env = env,
+    // Absolute guest paths only (ProotArgv enforces). The ready
+    // line is drained into the supervisor log as guest evidence;
+    // it also identifies this daemon in an orphan's cmdline.
+    val GUEST_COMMAND: List<String> = listOf(
+        "/bin/sh", "-c",
+        "echo tanto-daemon-ready; exec /usr/bin/sleep 86400",
+    )
+
+    fun resolveDaemon(
+        layout: PackLayout,
+        nativeLibDir: File,
+        manifest: PackManifest = layout.manifest,
+    ): ChildResolution {
+        val paths = ProotPaths.fromLayout(layout, nativeLibDir)
+        if (!paths.proot.isFile) {
+            return refused(
+                "PRoot missing at ${paths.proot.path} " +
+                    "(pinned $PROOT_NAME not bundled)"
             )
         }
-        return ChildSpec(
-            kind = ChildKind.PLACEHOLDER_SHELL,
-            argv = listOf(
-                "/system/bin/sh", "-c",
-                "echo tanto-supervisor-placeholder-ready; exec /system/bin/sleep 86400",
-            ),
-            env = mapOf("TMPDIR" to tmpDir.absolutePath),
+        if (paths.loader == null) {
+            return refused(
+                "PRoot loader missing in ${nativeLibDir.path} " +
+                    "(embedded-loader extraction is W^X-blocked)"
+            )
+        }
+        if (!layout.rootfs.isDirectory) {
+            return refused(
+                "Ubuntu rootfs not installed at ${layout.rootfs.path}; " +
+                    "download+install the pinned pack first"
+            )
+        }
+        val installedId = try {
+            UbuntuPackInstaller(layout, manifest).status().installedId
+        } catch (e: Exception) {
+            return refused(
+                "rootfs pack marker unreadable " +
+                    "(${e.javaClass.simpleName}: ${e.message}); " +
+                    "reinstall the pinned pack"
+            )
+        }
+        if (installedId == null) {
+            return refused(
+                "rootfs pack marker missing/unreadable " +
+                    "(${layout.rootfs.path}/${UbuntuPackInstaller.MARKER_NAME}); " +
+                    "reinstall the pinned pack"
+            )
+        }
+        if (installedId != manifest.id) {
+            return refused(
+                "installed pack $installedId != pinned ${manifest.id}; " +
+                    "reinstall the pinned pack"
+            )
+        }
+        // Guest leader binaries must exist in the rootfs itself;
+        // bin/ is a symlink to usr/bin in Ubuntu Base, accept either.
+        val guestSh = listOf("bin/sh", "usr/bin/sh")
+            .any { File(layout.rootfs, it).exists() }
+        val guestSleep = listOf("bin/sleep", "usr/bin/sleep")
+            .any { File(layout.rootfs, it).exists() }
+        if (!guestSh || !guestSleep) {
+            return refused(
+                "guest /bin/sh or /usr/bin/sleep missing in rootfs " +
+                    "(sh=$guestSh sleep=$guestSleep); reinstall the pinned pack"
+            )
+        }
+        val marker = File(layout.state, BootstrapScript.MARKER_NAME)
+        val bootstrapDone = try {
+            BootstrapScript.isDone(
+                if (marker.isFile) marker.readText() else null, manifest.id,
+            )
+        } catch (e: Exception) {
+            return refused(
+                "bootstrap marker unreadable (${marker.path}: " +
+                    "${e.javaClass.simpleName}: ${e.message}); " +
+                    "run the bootstrap child first"
+            )
+        }
+        if (!bootstrapDone) {
+            return refused(
+                "bootstrap marker missing/stale " +
+                    "(${marker.path} for pack ${manifest.id}); " +
+                    "run the bootstrap child first"
+            )
+        }
+        try {
+            layout.ensureHostDirs()
+        } catch (e: Exception) {
+            return refused(
+                "cannot create host dirs under ${layout.filesDir.path}: " +
+                    "${e.javaClass.simpleName}: ${e.message}"
+            )
+        }
+        // No DNS is configured here or in ProotArgv: no resolver
+        // bind, no nameserver env, /etc/resolv.conf stays exactly
+        // as the pinned pack shipped it. INTERNET remains the
+        // Slice 3 hash-scoped pack-download permission, unchanged.
+        val command = try {
+            ProotArgv.build(paths, GUEST_COMMAND)
+        } catch (e: Exception) {
+            return refused(
+                "PRoot argv invalid: ${e.javaClass.simpleName}: ${e.message}"
+            )
+        }
+        return ChildResolution.Ready(
+            ChildSpec(
+                kind = ChildKind.PROOT,
+                argv = command.argv,
+                env = command.env,
+            )
         )
+    }
+
+    private fun refused(why: String): ChildResolution.Refused =
+        ChildResolution.Refused("daemon refused: $why")
+}
+
+// Orphan identity after process death: a persisted pid alone proves
+// nothing (pid reuse), so an orphan is only ours when its cmdline
+// is exactly this daemon's PRoot invocation. The bootstrap child
+// shares PRoot+rootfs but not the daemon guest command, so it can
+// never match. Unreadable cmdline = not ours = never killed.
+object DaemonOrphan {
+    fun matchesDaemon(
+        cmdline: String,
+        prootPath: String,
+        rootfsPath: String,
+    ): Boolean {
+        val tokens = cmdline.split('\u0000').filter { it.isNotEmpty() }
+        return tokens.firstOrNull() == prootPath &&
+            "-r" in tokens &&
+            rootfsPath in tokens &&
+            "--kill-on-exit" in tokens &&
+            tokens.any { it.contains("tanto-daemon-ready") }
     }
 }
 

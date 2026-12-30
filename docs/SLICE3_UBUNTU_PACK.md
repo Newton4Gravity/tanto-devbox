@@ -104,10 +104,11 @@ shipped loader whenever the pin provides one (embedded-loader
 extraction is W^X-blocked). Guest command must be an absolute guest
 path; all host paths must be absolute.
 
-Not yet wired: the Slice 2 supervisor still spawns its placeholder
-PRoot guest (`-r / -- /system/bin/sleep`). Pointing the supervised
-child at this rootfs is the daemon slice; Slice 3 proves pack +
-argv + bootstrap without conflating daemon survival into the gate.
+Wired in Slice 4 (`docs/SLICE4_DAEMON.md`): the supervisor's
+supervised child now launches through this argv into the installed
+rootfs and refuses fail-closed when the rootfs or bootstrap marker
+is missing. Slice 3 proved pack + argv + bootstrap without
+conflating daemon survival into its gate.
 
 ## Bootstrap child
 
