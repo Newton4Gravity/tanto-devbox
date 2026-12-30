@@ -314,9 +314,35 @@ class SupervisorService : Service() {
 
     private fun drainChild(proc: Process, gen: Long) {
         thread(name = "tanto-child-drain", isDaemon = true) {
+            // Child output is untrusted: bounded line allocation,
+            // stateful redaction, and a rate limit so a flooding
+            // child cannot OOM the supervisor, evict its own
+            // evidence trail, or force unbounded fsyncs. Drops
+            // are counted and reported, never silent.
+            val sanitizer = ChildLogSanitizer()
+            val limiter = ChildLogRateLimiter()
             try {
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    if (gen == generation) store.log("child", line)
+                BoundedChildLines.read(proc.inputStream) { raw, truncated ->
+                    val line = sanitizer.sanitize(raw, truncated)
+                    if (line != null && gen == generation) {
+                        val decision =
+                            limiter.tryEmit(System.currentTimeMillis())
+                        if (decision.droppedToReport > 0) {
+                            store.log(
+                                "child",
+                                "log rate limit: dropped " +
+                                    "${decision.droppedToReport} lines",
+                            )
+                        }
+                        if (decision.emit) store.log("child", line)
+                    }
+                }
+                val dropped = limiter.drainDropped()
+                if (dropped > 0 && gen == generation) {
+                    store.log(
+                        "child",
+                        "log rate limit: dropped $dropped lines",
+                    )
                 }
             } catch (_: Exception) {
                 // Stream closes when the child dies; exit path logs it.

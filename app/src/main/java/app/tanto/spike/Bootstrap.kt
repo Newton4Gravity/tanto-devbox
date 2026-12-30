@@ -157,13 +157,23 @@ class BootstrapRunner(
 
         // Drain concurrently with a bounded tail: readText() before
         // waitFor would block past the timeout on a hung child.
+        // Bounded line allocation + redaction (Phase A4): the tail
+        // is shown in the UI, so it gets the same treatment as
+        // the durable child log. No rate limit here: bootstrap
+        // output is bursty (apt) and only the tail is retained.
         val buf = StringBuilder()
+        val sanitizer = ChildLogSanitizer()
         val drain = thread(isDaemon = true) {
             try {
-                process.inputStream.bufferedReader().forEachLine { line ->
-                    synchronized(buf) {
-                        buf.append(line).append('\n')
-                        if (buf.length > 8192) buf.delete(0, buf.length - 8192)
+                BoundedChildLines.read(process.inputStream) { raw, truncated ->
+                    val line = sanitizer.sanitize(raw, truncated)
+                    if (line != null) {
+                        synchronized(buf) {
+                            buf.append(line).append('\n')
+                            if (buf.length > 8192) {
+                                buf.delete(0, buf.length - 8192)
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {

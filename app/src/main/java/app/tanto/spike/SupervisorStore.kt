@@ -25,6 +25,12 @@ class SupervisorStore(private val dir: File) {
     @Synchronized
     fun load(): SupervisorSnapshot {
         if (!stateFile.isFile) return SupervisorSnapshot()
+        // A bloated/corrupt state file must not be materialised
+        // line by line on boot; treat it as unreadable (safe
+        // default) rather than allocating without bound.
+        if (stateFile.length() > MAX_STATE_BYTES) {
+            return SupervisorSnapshot(detail = "state-unreadable")
+        }
         val map = mutableMapOf<String, String>()
         try {
             stateFile.forEachLine { line ->
@@ -69,10 +75,15 @@ class SupervisorStore(private val dir: File) {
             append("lastExitAtMs=").append(snapshot.lastExitAtMs).append('\n')
             append("lastExitInfoTsMs=").append(snapshot.lastExitInfoTsMs).append('\n')
             append("updatedAtMs=").append(snapshot.updatedAtMs).append('\n')
-            // detail is free text; keep it single-line so the format
-            // stays parseable no matter what a caller passes.
+            // detail is free text; keep it single-line, redacted,
+            // and capped so the format stays parseable and bounded
+            // no matter what a caller passes.
             append("detail=")
-                .append(snapshot.detail.replace('\n', ' ').replace('\r', ' '))
+                .append(
+                    LogRedactor.redact(snapshot.detail)
+                        .replace('\n', ' ').replace('\r', ' ')
+                        .take(MAX_LINE_CHARS),
+                )
                 .append('\n')
         }
         val tmp = File(dir, "$STATE_NAME.tmp")
@@ -102,18 +113,51 @@ class SupervisorStore(private val dir: File) {
     @Synchronized
     fun log(tag: String, message: String, atMs: Long = System.currentTimeMillis()) {
         dir.mkdirs()
+        // Tag is internal today; cap/sanitise anyway so no caller
+        // can forge extra log lines or unbounded records via it.
+        val cleanTag = tag.replace(WHITESPACE, " ").trim()
+            .take(MAX_TAG_CHARS).ifEmpty { "log" }
         val clean = LogRedactor.redact(message)
             .replace('\n', ' ').replace('\r', ' ')
             .take(MAX_LINE_CHARS)
-        val line = "$atMs $tag $clean\n"
-        if (logFile.isFile && logFile.length() + line.length > MAX_LOG_BYTES) {
-            rotatedLogFile.delete()
-            logFile.renameTo(rotatedLogFile)
+        val bytes = "$atMs $cleanTag $clean\n".toByteArray(Charsets.UTF_8)
+        // Retention is byte-accurate (multibyte text counts its
+        // UTF-8 bytes, not chars) and holds even if the files
+        // were pre-grown past the cap by something else: an
+        // oversized rotated file is dropped, an oversized main
+        // file is truncated rather than renamed into retention,
+        // and a failed rotation truncates instead of letting the
+        // main file grow without bound.
+        if (rotatedLogFile.isFile &&
+            rotatedLogFile.length() > MAX_LOG_BYTES
+        ) {
+            truncate(rotatedLogFile)
+        }
+        if (logFile.isFile &&
+            logFile.length() + bytes.size > MAX_LOG_BYTES
+        ) {
+            if (logFile.length() > MAX_LOG_BYTES) {
+                truncate(logFile)
+            } else {
+                rotatedLogFile.delete()
+                if (!logFile.renameTo(rotatedLogFile)) {
+                    truncate(logFile)
+                }
+            }
         }
         FileOutputStream(logFile, true).use { out ->
-            out.write(line.toByteArray(Charsets.UTF_8))
+            out.write(bytes)
             out.flush()
             out.fd.sync()
+        }
+    }
+
+    private fun truncate(file: File) {
+        try {
+            FileOutputStream(file, false).use { it.fd.sync() }
+        } catch (_: Exception) {
+            // Best effort: the append below still proceeds, and
+            // the next log call retries the bound.
         }
     }
 
@@ -122,10 +166,11 @@ class SupervisorStore(private val dir: File) {
     @Synchronized
     fun logTail(maxBytes: Int = 8_192): String {
         if (!logFile.isFile) return ""
+        val cappedMaxBytes = maxBytes.coerceIn(0, MAX_LOG_BYTES)
         return try {
             RandomAccessFile(logFile, "r").use { raf ->
                 val len = raf.length()
-                val start = maxOf(0L, len - maxBytes)
+                val start = maxOf(0L, len - cappedMaxBytes)
                 raf.seek(start)
                 val buf = ByteArray((len - start).toInt())
                 raf.readFully(buf)
@@ -152,6 +197,9 @@ class SupervisorStore(private val dir: File) {
         const val LOG_NAME = "supervisor.log"
         const val MAX_LOG_BYTES = 256 * 1024
         const val MAX_LINE_CHARS = 500
+        const val MAX_TAG_CHARS = 32
+        const val MAX_STATE_BYTES = 64 * 1024
+        private val WHITESPACE = Regex("\\s+")
 
         // Production location: filesDir/state, outside any rootfs.
         fun inFilesDir(filesDir: File): SupervisorStore =
