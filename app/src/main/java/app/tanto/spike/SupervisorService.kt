@@ -21,21 +21,34 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
-// Slice 2 production supervisor: specialUse FGS owning exactly one
-// child (PRoot slot when present, placeholder shell until Slice 3).
+// Slice 2 production supervisor, Slice 4 daemon child: specialUse
+// FGS owning exactly one child — the pinned PRoot running the
+// daemon guest inside the installed Ubuntu rootfs (ChildResolver).
 // All transitions serialize on one executor; child wait/drain threads
 // only post events back. Policy lives in SupervisorCore, persistence
 // in SupervisorStore; this class is the Android shell around them.
 //
 // Invariants:
-//  - desiredRunning changes only on explicit START / STOP.
+//  - desiredRunning changes only on explicit START / STOP. RESUME,
+//    boot, and sticky respawn are nudges: ensure running iff
+//    already desired, never resurrect after an explicit stop.
 //  - locks held iff SupervisorPolicy.locksHeld(state); terminal
-//    failure and stop always release them.
-//  - no orphan children: stop, terminal failure, and onDestroy all
-//    destroy the child; a sticky respawn re-reads desired state
-//    instead of blindly respawning (Slice 0 probe orphan lesson).
-//  - generation counter makes stale child-exit / backoff events from
-//    a previous start/stop cycle no-ops (rapid stop/start lesson).
+//    failure, preflight refusal, and stop always release them.
+//  - fail-closed spawn: missing PRoot/loader/rootfs/pack marker/
+//    bootstrap marker refuses to FAILED with the reason in the
+//    status detail — no placeholder child, no phantom RUNNING.
+//  - no orphan children: stop is verified dead (bounded
+//    rechecks, never clean over a live child) even if the
+//    exit event is lost, onDestroy SIGKILLs the PRoot parent
+//    (PRoot ignores SIGTERM; tracees die via PTRACE_O_EXITKILL,
+//    --kill-on-exit covers leader exit), a post-fork failure
+//    destroys the just-spawned child before any respawn, and a
+//    fresh process reconciles persisted state and sweeps a
+//    cmdline-verified daemon orphan instead of claiming RUNNING
+//    for a child it does not own.
+//  - child-exit events are accepted by process identity, so the
+//    exit stop is waiting for can never be dropped as "stale";
+//    generation only invalidates backoff timers.
 class SupervisorService : Service() {
 
     private lateinit var store: SupervisorStore
@@ -73,8 +86,58 @@ class SupervisorService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = SupervisorStore.inFilesDir(filesDir)
-        snapshot = store.load()
+        val persisted = store.load()
+        sweepDaemonOrphan(persisted)
+        // Reconcile before anything can read us as RUNNING: a fresh
+        // process owns no child, whatever was persisted.
+        snapshot = SupervisorPolicy.recoveredSnapshot(persisted)
+        try {
+            store.save(snapshot)
+            store.log(
+                "supervisor",
+                "recovered persistedState=${persisted.state} " +
+                    "persistedPid=${persisted.childPid} -> ${snapshot.statusLine()}",
+            )
+        } catch (_: Exception) {
+            // In-memory reconciliation still stands; a durable-write
+            // failure must not crash service creation.
+        }
         captureExitReason()
+    }
+
+    // A previous process may have died leaving the PRoot daemon
+    // behind. Kill it only when its cmdline proves it is this
+    // daemon (DaemonOrphan); a reused pid or an unreadable cmdline
+    // is never touched. Runs on the main thread in onCreate, but
+    // is one small /proc read plus a signal — no waiting.
+    private fun sweepDaemonOrphan(persisted: SupervisorSnapshot) {
+        val pid = persisted.childPid
+        if (pid <= 0 || pid > Int.MAX_VALUE) return
+        val cmdline = try {
+            File("/proc/$pid/cmdline").readText()
+        } catch (_: Exception) {
+            return // dead already, or not ours to inspect
+        }
+        val prootPath = File(
+            applicationInfo.nativeLibraryDir, ChildResolver.PROOT_NAME,
+        ).absolutePath
+        val rootfsPath = PackLayout(filesDir).rootfs.absolutePath
+        if (DaemonOrphan.matchesDaemon(cmdline, prootPath, rootfsPath)) {
+            store.log(
+                "supervisor",
+                "killing daemon orphan pid=$pid from previous process",
+            )
+            try {
+                android.os.Process.killProcess(pid.toInt())
+            } catch (_: Exception) {
+                // Already gone; recovery proceeds either way.
+            }
+        } else {
+            store.log(
+                "supervisor",
+                "persisted pid=$pid is not a daemon orphan; left alone",
+            )
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -95,13 +158,9 @@ class SupervisorService : Service() {
                 // Sticky respawn after process death: intent is null.
                 // Resume only if persisted intent says so.
                 else -> {
+                    // Sticky respawn is a nudge, same gate as RESUME.
                     store.log("supervisor", "sticky respawn desired=${snapshot.desiredRunning}")
-                    if (snapshot.desiredRunning) {
-                        startSupervision(explicit = false, source = "sticky")
-                    } else {
-                        transition(SupervisorState.IDLE, "sticky respawn, not desired")
-                        shutdownService()
-                    }
+                    startSupervision(explicit = false, source = "sticky")
                 }
             }
         }
@@ -125,6 +184,7 @@ class SupervisorService : Service() {
         // and onDestroy has no grace window left. No clean state
         // is persisted here: the kill is sent, not confirmed, and
         // the persisted pid is what a later process sweeps by.
+        // Tracees die via PTRACE_O_EXITKILL when the parent dies.
         destroyed = true
         generation++
         backoffFuture?.cancel(false)
@@ -145,46 +205,84 @@ class SupervisorService : Service() {
     // ---- executor-thread state machine ----
 
     private fun startSupervision(explicit: Boolean, source: String) {
-        if (snapshot.state == SupervisorState.RUNNING ||
-            snapshot.state == SupervisorState.STARTING ||
-            snapshot.state == SupervisorState.BACKOFF
+        val childActive = child?.isAlive == true ||
+            backoffFuture?.let { !it.isDone } == true
+        when (
+            SupervisorPolicy.startDecision(
+                explicit = explicit,
+                desiredRunning = snapshot.desiredRunning,
+                state = snapshot.state,
+                childActive = childActive,
+            )
         ) {
-            // Duplicate start (boot + sticky + UI racing) is a no-op,
-            // never a second child.
-            if (!snapshot.desiredRunning) {
-                update { it.copy(desiredRunning = true) }
-            }
-            store.log("supervisor", "start ignored, already ${snapshot.state} source=$source")
-            return
-        }
-        if (snapshot.state == SupervisorState.STOPPING) {
-            // Rapid stop -> start: old child may still be dying. Record
-            // intent and retry once it finalizes, never run two children.
-            update { it.copy(desiredRunning = true) }
-            store.log("supervisor", "start deferred until stop finalizes source=$source")
-            executor.schedule({
-                if (snapshot.desiredRunning &&
-                    snapshot.state == SupervisorState.IDLE
+            SupervisorPolicy.StartDecision.REFUSE_NOT_DESIRED -> {
+                // RESUME/boot/sticky after an explicit stop: intent
+                // is not ours to write. Shut down only when nothing
+                // is being supervised or stopped.
+                store.log(
+                    "supervisor",
+                    "resume ignored, not desired source=$source state=${snapshot.state}",
+                )
+                if (snapshot.state == SupervisorState.IDLE ||
+                    snapshot.state == SupervisorState.FAILED
                 ) {
-                    startSupervision(explicit, source)
+                    if (snapshot.state != SupervisorState.IDLE) {
+                        transition(SupervisorState.IDLE, "resume ignored, not desired")
+                    }
+                    shutdownService()
                 }
-            }, 500, TimeUnit.MILLISECONDS)
-            return
+                return
+            }
+            SupervisorPolicy.StartDecision.ALREADY_ACTIVE -> {
+                // Duplicate start (boot + sticky + UI racing) is a
+                // no-op, never a second child. An explicit start
+                // still records intent.
+                if (explicit && !snapshot.desiredRunning) {
+                    update { it.copy(desiredRunning = true) }
+                }
+                store.log(
+                    "supervisor",
+                    "start ignored, already ${snapshot.state} source=$source",
+                )
+                return
+            }
+            SupervisorPolicy.StartDecision.DEFER_UNTIL_STOP -> {
+                // Rapid stop -> start: old child may still be dying.
+                // Record intent; stop finalization runs the deferred
+                // start. Never run two children.
+                update { it.copy(desiredRunning = true) }
+                store.log(
+                    "supervisor",
+                    "start deferred until stop finalizes source=$source",
+                )
+                return
+            }
+            SupervisorPolicy.StartDecision.SPAWN -> Unit
         }
         generation++
         spawnsThisSession = 0
         backoffFuture?.cancel(false)
+        backoffFuture = null
         // Explicit start and boot/resume both get a fresh failure
         // budget: FAILED is terminal for that run, not forever.
+        // Only explicit start writes desired intent; a resume that
+        // reached SPAWN already had it set.
         update {
             it.copy(
-                desiredRunning = true,
+                desiredRunning = if (explicit) true else it.desiredRunning,
                 consecutiveFailures = 0,
                 detail = "start source=$source explicit=$explicit",
             )
         }
         store.log("supervisor", "start source=$source explicit=$explicit")
-        if (!transition(SupervisorState.STARTING, "start source=$source")) return
+        // Recovered STARTING (fresh process, desired, no child yet)
+        // is already the right state; every other spawn path must
+        // transition into it.
+        if (snapshot.state != SupervisorState.STARTING &&
+            !transition(SupervisorState.STARTING, "start source=$source")
+        ) {
+            return
+        }
         spawnChild()
     }
 
@@ -195,19 +293,43 @@ class SupervisorService : Service() {
         update { it.copy(desiredRunning = false, detail = "stop source=$source") }
         store.log("supervisor", "stop source=$source state=${snapshot.state}")
         val proc = child
-        if (proc == null || !proc.isAlive) {
-            child = null
-            transition(SupervisorState.IDLE, "stopped, no live child")
-            shutdownService()
-            return
+        when (
+            SupervisorPolicy.stopDecision(
+                state = snapshot.state,
+                hasLiveChild = proc?.isAlive == true,
+            )
+        ) {
+            SupervisorPolicy.StopDecision.ALREADY_STOPPING -> {
+                // Idempotent: the first stop's grace/deadline tasks
+                // own finalization; a repeat stop only re-clears
+                // desired intent (cancelling any deferred start).
+                store.log("supervisor", "stop already in progress source=$source")
+                return
+            }
+            SupervisorPolicy.StopDecision.FINALIZE_NOW -> {
+                child = null
+                update { it.copy(childPid = -1) }
+                if (snapshot.state != SupervisorState.IDLE) {
+                    transition(SupervisorState.IDLE, "stopped, no live child")
+                }
+                shutdownService()
+                return
+            }
+            SupervisorPolicy.StopDecision.STOP_CHILD -> Unit
         }
+        // proc is live here (stopDecision checked).
+        val stopping = proc!!
         transition(SupervisorState.STOPPING, "stop source=$source")
-        proc.destroy()
-        val gen = generation
+        stopping.destroy()
+        // PRoot ignores SIGTERM, so the grace kill is the expected
+        // path for the daemon, not an anomaly: SIGKILL the PRoot
+        // parent and its tracees die via PTRACE_O_EXITKILL.
         executor.schedule({
-            if (gen == generation && proc.isAlive) {
+            if (snapshot.state == SupervisorState.STOPPING &&
+                child === stopping && stopping.isAlive
+            ) {
                 store.log("supervisor", "child ignored SIGTERM, forcing kill")
-                proc.destroyForcibly()
+                stopping.destroyForcibly()
             }
         }, SupervisorPolicy.STOP_GRACE_MS, TimeUnit.MILLISECONDS)
         // Verification backstop (ChildTerminationPolicy): the
@@ -216,10 +338,10 @@ class SupervisorService : Service() {
         // proof of death. Verify on a bounded schedule; never
         // finalize clean -- IDLE, shutdown, deferred respawn --
         // while this child is still alive.
-        if (stopVerifyFor !== proc) {
-            stopVerifyFor = proc
+        if (stopVerifyFor !== stopping) {
+            stopVerifyFor = stopping
             executor.schedule(
-                { verifyStop(proc, rechecksDone = 0) },
+                { verifyStop(stopping, rechecksDone = 0) },
                 SupervisorPolicy.STOP_GRACE_MS +
                     ChildTerminationPolicy.VERIFY_MARGIN_MS,
                 TimeUnit.MILLISECONDS,
@@ -251,15 +373,10 @@ class SupervisorService : Service() {
                     )
                 }
                 store.log("supervisor", "stop verified: child dead")
-                transition(SupervisorState.IDLE, "stop verified")
-                if (snapshot.desiredRunning) {
-                    // A start deferred during the stop runs only
-                    // now that the old child is confirmed dead:
-                    // never two child trees.
-                    startSupervision(explicit = true, source = "deferred-start")
-                } else {
-                    shutdownService()
-                }
+                // Deferred start (if any) runs inside finalizeStop
+                // only now that the old child is confirmed dead:
+                // never two child trees.
+                finalizeStop()
             }
             ChildTerminationPolicy.StopVerdict.RECHECK_UNCONFIRMED -> {
                 proc.destroyForcibly()
@@ -301,6 +418,22 @@ class SupervisorService : Service() {
                 shutdownService()
             }
         }
+
+    // STOPPING (or a stopped child exit) has completed: land in
+    // IDLE, then run a deferred start if one recorded intent
+    // during the stop, else shut the service down.
+    private fun finalizeStop() {
+        stopVerifyFor = null
+        if (snapshot.state != SupervisorState.IDLE) {
+            transition(SupervisorState.IDLE, "stop finalized")
+        }
+        when (SupervisorPolicy.afterStopFinalized(snapshot.desiredRunning)) {
+            SupervisorPolicy.AfterStop.RESTART_DEFERRED_START -> {
+                store.log("supervisor", "running deferred start after stop")
+                startSupervision(explicit = true, source = "deferred-start")
+            }
+            SupervisorPolicy.AfterStop.SHUTDOWN -> shutdownService()
+        }
     }
 
     private fun spawnChild() {
@@ -308,18 +441,83 @@ class SupervisorService : Service() {
             store.log("supervisor", "spawn refused: service destroyed")
             return
         }
-        val tmpDir = File(filesDir, "state/tmp").apply { mkdirs() }
-        val spec = ChildResolver.resolve(
-            File(applicationInfo.nativeLibraryDir), tmpDir,
-        )
         val gen = generation
-        try {
-            val proc = ProcessBuilder(spec.argv)
+        // Pre-spawn sweep: a live owned child here means an earlier
+        // invariant broke. Kill it and take the backoff path so the
+        // SIGKILL lands before any respawn — never two trees.
+        val existing = child
+        if (existing != null && existing.isAlive) {
+            store.log(
+                "supervisor",
+                "spawn refused: previous child still alive, killing it first",
+            )
+            existing.destroyForcibly()
+            child = null
+            handleChildExit(gen, proc = null, exitCode = -1, spawnFailure = true)
+            return
+        }
+        child = null
+
+        // Fail-closed preflight, re-run on every spawn (initial and
+        // backoff restart): a rootfs swapped/removed or bootstrap
+        // marker lost since the last run refuses here instead of
+        // spawning into a broken guest or a placeholder.
+        val layout = PackLayout(filesDir)
+        val resolution = try {
+            ChildResolver.resolveDaemon(
+                layout, File(applicationInfo.nativeLibraryDir),
+            )
+        } catch (e: Exception) {
+            // Preflight itself must never wedge STARTING.
+            ChildResolution.Refused(
+                "daemon refused: preflight failed " +
+                    "${e.javaClass.simpleName}: ${e.message}"
+            )
+        }
+        val spec = when (resolution) {
+            is ChildResolution.Refused -> {
+                update {
+                    it.copy(
+                        childKind = ChildKind.NONE,
+                        childPid = -1,
+                        detail = resolution.reason,
+                    )
+                }
+                store.log("supervisor", resolution.reason)
+                // Terminal for this run, not a backoff loop: the
+                // missing piece needs an owner action (install /
+                // bootstrap), and desired intent stays set per the
+                // Slice 2 contract so boot/explicit start retries
+                // after it is fixed. Locks release via FAILED.
+                transition(SupervisorState.FAILED, resolution.reason)
+                shutdownService()
+                return
+            }
+            is ChildResolution.Ready -> resolution.spec
+        }
+
+        val proc = try {
+            ProcessBuilder(spec.argv)
                 .directory(filesDir)
                 .redirectErrorStream(true)
                 .apply { environment().putAll(spec.env) }
                 .start()
-            child = proc
+        } catch (e: Exception) {
+            store.log(
+                "supervisor",
+                "spawn failed kind=${spec.kind} ${e.javaClass.simpleName}: ${e.message}",
+            )
+            handleChildExit(gen, proc = null, exitCode = -1, spawnFailure = true)
+            return
+        }
+        child = proc
+        // Ownership handshake: anything that throws after the fork
+        // (durable-state IO, illegal transition, thread start)
+        // destroys the just-spawned child before the failure path
+        // can schedule a respawn. A log/state write failure must
+        // never leak a second daemon tree.
+        var owned = false
+        try {
             if (destroyed) {
                 // Forked while onDestroy ran (see [child]): kill
                 // the just-spawned child, schedule nothing.
@@ -340,15 +538,18 @@ class SupervisorService : Service() {
                     childPid = pid,
                     restartCount = it.restartCount +
                         if (spawnsThisSession > 1) 1 else 0,
-                    detail = "spawned ${spec.kind}",
+                    detail = "spawned ${spec.kind} daemon in Ubuntu rootfs",
                 )
             }
             store.log(
                 "supervisor",
-                "child spawned kind=${spec.kind} pid=$pid argv0=${spec.argv.first()}",
+                "child spawned kind=${spec.kind} pid=$pid argv0=${spec.argv.first()} " +
+                    "rootfs=${layout.rootfs.absolutePath}",
             )
-            transition(SupervisorState.RUNNING, "child pid=$pid")
-            drainChild(proc, gen)
+            check(transition(SupervisorState.RUNNING, "child pid=$pid")) {
+                "illegal transition to RUNNING from ${snapshot.state}"
+            }
+            drainChild(proc)
             thread(name = "tanto-child-wait", isDaemon = true) {
                 val code = try {
                     proc.waitFor()
@@ -356,22 +557,38 @@ class SupervisorService : Service() {
                     -1
                 }
                 try {
-                    executor.execute { handleChildExit(gen, code) }
+                    executor.execute {
+                        handleChildExit(gen, proc, code)
+                    }
                 } catch (_: Exception) {
                     // Service destroyed while child exited; onDestroy
                     // already destroyed the child and released locks.
                 }
             }
+            owned = true
         } catch (e: Exception) {
             store.log(
                 "supervisor",
-                "spawn failed kind=${spec.kind} ${e.javaClass.simpleName}: ${e.message}",
+                "post-spawn failure, destroying child " +
+                    "${e.javaClass.simpleName}: ${e.message}",
             )
-            handleChildExit(gen, exitCode = -1, spawnFailure = true)
+            if (!owned) {
+                try {
+                    proc.destroyForcibly()
+                } catch (_: Exception) {
+                    // Already dead; failure path still runs.
+                }
+            }
+            handleChildExit(gen, proc, exitCode = -1, spawnFailure = true)
         }
     }
 
-    private fun handleChildExit(gen: Long, exitCode: Int, spawnFailure: Boolean = false) {
+    private fun handleChildExit(
+        gen: Long,
+        proc: Process?,
+        exitCode: Int,
+        spawnFailure: Boolean = false,
+    ) {
         if (destroyed) {
             // Queued before onDestroy shut the executor down:
             // scheduling a backoff now would throw or resurrect
@@ -379,15 +596,36 @@ class SupervisorService : Service() {
             store.log("supervisor", "child exit after destroy ignored")
             return
         }
-        if (gen != generation) {
-            store.log("supervisor", "stale child exit ignored gen=$gen current=$generation")
+        // Identity, not generation: the exit stop is waiting for
+        // carries the spawn-time generation that stop itself bumped,
+        // and dropping it as stale wedged STOPPING forever. An exit
+        // for a process we no longer own is the only stale kind.
+        if (proc != null && proc !== child) {
+            store.log("supervisor", "stale child exit ignored (not current child)")
+            return
+        }
+        if (proc == null && gen != generation) {
+            store.log("supervisor", "stale spawn failure ignored gen=$gen current=$generation")
             return
         }
         val now = System.currentTimeMillis()
+        val stopping = snapshot.state == SupervisorState.STOPPING
         val stable = !spawnFailure &&
             SupervisorPolicy.isStableRun(childStartedAtMs, now)
+        // Defense in depth: never null a live child reference
+        // without destroying it first.
+        if (child?.isAlive == true) {
+            store.log("supervisor", "destroying live child on exit path")
+            child?.destroyForcibly()
+        }
         child = null
-        val failures = if (stable) 1 else snapshot.consecutiveFailures + 1
+        val failures = when {
+            // An expected stop exit is not a failure.
+            stopping || !snapshot.desiredRunning ->
+                snapshot.consecutiveFailures
+            stable -> 1
+            else -> snapshot.consecutiveFailures + 1
+        }
         update {
             it.copy(
                 childPid = -1,
@@ -405,14 +643,11 @@ class SupervisorService : Service() {
         when (
             SupervisorPolicy.onChildExit(
                 desiredRunning = snapshot.desiredRunning,
-                stopping = snapshot.state == SupervisorState.STOPPING,
+                stopping = stopping,
                 consecutiveFailuresAfterThisExit = failures,
             )
         ) {
-            SupervisorPolicy.ExitAction.STAY_STOPPED -> {
-                transition(SupervisorState.IDLE, "child exited, not desired")
-                shutdownService()
-            }
+            SupervisorPolicy.ExitAction.STAY_STOPPED -> finalizeStop()
             SupervisorPolicy.ExitAction.TERMINAL_FAILURE -> {
                 // Terminal: locks released by transition, service
                 // stops, desiredRunning deliberately left set so a
@@ -434,9 +669,9 @@ class SupervisorService : Service() {
                 backoffFuture = executor.schedule({
                     if (gen == generation &&
                         snapshot.desiredRunning &&
-                        snapshot.state == SupervisorState.BACKOFF
-                    ) {
+                        snapshot.state == SupervisorState.BACKOFF &&
                         transition(SupervisorState.STARTING, "backoff elapsed")
+                    ) {
                         spawnChild()
                     }
                 }, delay, TimeUnit.MILLISECONDS)
@@ -444,11 +679,11 @@ class SupervisorService : Service() {
         }
     }
 
-    private fun drainChild(proc: Process, gen: Long) {
+    private fun drainChild(proc: Process) {
         thread(name = "tanto-child-drain", isDaemon = true) {
             try {
                 proc.inputStream.bufferedReader().forEachLine { line ->
-                    if (gen == generation) store.log("child", line)
+                    if (proc === child) store.log("child", line)
                 }
             } catch (_: Exception) {
                 // Stream closes when the child dies; exit path logs it.
