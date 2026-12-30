@@ -429,10 +429,12 @@ private fun SpikeScreen(palette: Palette) {
             }
         }
 
-        // Slice 2 supervisor: desired state survives kill/reboot;
-        // start/stop here are the only places desired state changes.
+        // Slice 4 daemon supervisor: desired state survives
+        // kill/reboot; start/stop here are the only places desired
+        // state changes. Start refuses FAILED by name until the
+        // Ubuntu pack is installed and bootstrapped.
         ProbeCard(palette) {
-            SectionLabel("SUPERVISOR · SLICE 2", palette)
+            SectionLabel("DAEMON SUPERVISOR · SLICE 4", palette)
             Spacer(Modifier.height(8.dp))
             Text(
                 supervisorStatus,

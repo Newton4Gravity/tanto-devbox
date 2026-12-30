@@ -8,8 +8,10 @@ import java.io.File
 import java.nio.file.Files
 
 // Slice 2 gates, JVM side: backoff cap, terminal failure, lock policy,
-// desired-state persistence, bounded durable log, child resolution.
-// On-device survival gates are listed in docs/SLICE2_SUPERVISOR.md.
+// desired-state persistence, bounded durable log. Slice 4 daemon
+// child resolution/state decisions live in DaemonChildTest.
+// On-device survival gates are listed in docs/SLICE2_SUPERVISOR.md
+// and docs/SLICE4_DAEMON.md.
 class SupervisorTest {
 
     @Test fun backoffDoublesAndCapsAt60s() {
@@ -130,7 +132,7 @@ class SupervisorTest {
             val snap = SupervisorSnapshot(
                 desiredRunning = true,
                 state = SupervisorState.BACKOFF,
-                childKind = ChildKind.PLACEHOLDER_SHELL,
+                childKind = ChildKind.PROOT,
                 restartCount = 3,
                 consecutiveFailures = 2,
                 lastExitCode = 137,
@@ -140,7 +142,7 @@ class SupervisorTest {
             val loaded = SupervisorStore(dir).load() // fresh instance = reboot
             assertTrue(loaded.desiredRunning)
             assertEquals(SupervisorState.BACKOFF, loaded.state)
-            assertEquals(ChildKind.PLACEHOLDER_SHELL, loaded.childKind)
+            assertEquals(ChildKind.PROOT, loaded.childKind)
             assertEquals(3, loaded.restartCount)
             assertEquals(137, loaded.lastExitCode)
             assertEquals("line1 line2", loaded.detail)
@@ -190,33 +192,4 @@ class SupervisorTest {
         }
     }
 
-    @Test fun childResolutionPrefersProotSlot() {
-        val nativeDir = Files.createTempDirectory("tanto-native").toFile()
-        val tmpDir = Files.createTempDirectory("tanto-tmp").toFile()
-        try {
-            // No PRoot bundled yet: placeholder shell, exec'd sleeper.
-            val placeholder = ChildResolver.resolve(nativeDir, tmpDir)
-            assertEquals(ChildKind.PLACEHOLDER_SHELL, placeholder.kind)
-            assertEquals("/system/bin/sh", placeholder.argv.first())
-            assertTrue(placeholder.argv.last().contains("exec /system/bin/sleep"))
-
-            // PRoot slot present: it wins; loader env only when shipped.
-            File(nativeDir, ChildResolver.PROOT_NAME).writeText("fake")
-            val proot = ChildResolver.resolve(nativeDir, tmpDir)
-            assertEquals(ChildKind.PROOT, proot.kind)
-            assertTrue(proot.argv.first().endsWith(ChildResolver.PROOT_NAME))
-            assertFalse(proot.env.containsKey("PROOT_LOADER"))
-            assertEquals(tmpDir.absolutePath, proot.env["PROOT_TMP_DIR"])
-
-            File(nativeDir, ChildResolver.PROOT_LOADER_NAME).writeText("fake")
-            val withLoader = ChildResolver.resolve(nativeDir, tmpDir)
-            assertTrue(
-                withLoader.env["PROOT_LOADER"]!!
-                    .endsWith(ChildResolver.PROOT_LOADER_NAME)
-            )
-        } finally {
-            nativeDir.deleteRecursively()
-            tmpDir.deleteRecursively()
-        }
-    }
 }
