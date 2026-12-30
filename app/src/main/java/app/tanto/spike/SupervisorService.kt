@@ -37,7 +37,8 @@ import kotlin.concurrent.thread
 //  - fail-closed spawn: missing PRoot/loader/rootfs/pack marker/
 //    bootstrap marker refuses to FAILED with the reason in the
 //    status detail — no placeholder child, no phantom RUNNING.
-//  - no orphan children: stop finalizes by deadline even if the
+//  - no orphan children: stop is verified dead (bounded
+//    rechecks, never clean over a live child) even if the
 //    exit event is lost, onDestroy SIGKILLs the PRoot parent
 //    (PRoot ignores SIGTERM; tracees die via PTRACE_O_EXITKILL,
 //    --kill-on-exit covers leader exit), a post-fork failure
@@ -59,7 +60,18 @@ class SupervisorService : Service() {
     // Executor-thread-only mutable state (except @Volatile mirrors read
     // by onTaskRemoved / onDestroy).
     @Volatile private var snapshot = SupervisorSnapshot()
-    private var child: Process? = null
+    // @Volatile + [destroyed]: onDestroy (main thread) and
+    // spawnChild (executor thread) race. spawnChild publishes
+    // child, then reads destroyed; onDestroy sets destroyed, then
+    // reads child. Volatile ordering guarantees at least one side
+    // sees the other, so a child forked during destruction is
+    // always killed by somebody -- never leaked as an orphan.
+    @Volatile private var child: Process? = null
+    @Volatile private var destroyed: Boolean = false
+    // Process the stop-verification chain is already running for,
+    // so a repeat stop cannot start a second chain that would
+    // burn the recheck bound at double speed. Executor-only.
+    private var stopVerifyFor: Process? = null
     private var childStartedAtMs: Long = 0
     private var spawnsThisSession: Int = 0
     private var backoffFuture: ScheduledFuture<*>? = null
@@ -168,37 +180,23 @@ class SupervisorService : Service() {
 
     override fun onDestroy() {
         // Never leave an orphan child behind a dead supervisor.
-        // SIGKILL, not SIGTERM: PRoot ignores SIGTERM and there is
-        // no grace window left in onDestroy; tracees die via
-        // PTRACE_O_EXITKILL when the PRoot parent dies.
+        // SIGKILL, not SIGTERM: the PRoot child ignores SIGTERM
+        // and onDestroy has no grace window left. No clean state
+        // is persisted here: the kill is sent, not confirmed, and
+        // the persisted pid is what a later process sweeps by.
+        // Tracees die via PTRACE_O_EXITKILL when the parent dies.
+        destroyed = true
         generation++
         backoffFuture?.cancel(false)
         child?.let {
-            store.log("supervisor", "service destroyed, killing child pid=${snapshot.childPid}")
+            store.log(
+                "supervisor",
+                "service destroyed, killing child pid=${snapshot.childPid} " +
+                    "(kill unconfirmed)",
+            )
             it.destroyForcibly()
         }
         child = null
-        // Persist an honest observed state if we were mid-supervision
-        // (desired intent untouched; FAILED/IDLE keep their detail).
-        if (snapshot.state == SupervisorState.STARTING ||
-            snapshot.state == SupervisorState.RUNNING ||
-            snapshot.state == SupervisorState.BACKOFF ||
-            snapshot.state == SupervisorState.STOPPING
-        ) {
-            try {
-                snapshot = snapshot.copy(
-                    state = SupervisorState.IDLE,
-                    childKind = ChildKind.NONE,
-                    childPid = -1,
-                    detail = "service destroyed desired=${snapshot.desiredRunning}",
-                    updatedAtMs = System.currentTimeMillis(),
-                )
-                store.save(snapshot)
-            } catch (_: Exception) {
-                // Recovery reconciliation on next onCreate still
-                // clears any phantom RUNNING this leaves behind.
-            }
-        }
         releaseLocks()
         executor.shutdownNow()
         super.onDestroy()
@@ -334,42 +332,98 @@ class SupervisorService : Service() {
                 stopping.destroyForcibly()
             }
         }, SupervisorPolicy.STOP_GRACE_MS, TimeUnit.MILLISECONDS)
-        // Finalization deadline: the exit event accelerates this,
-        // never gates it. If it is lost, STOPPING still finalizes
-        // here instead of wedging with the notification up.
-        executor.schedule({
-            if (snapshot.state == SupervisorState.STOPPING &&
-                child === stopping
-            ) {
-                if (stopping.isAlive) {
-                    store.log(
-                        "supervisor",
-                        "stop deadline: child still alive after SIGKILL, " +
-                            "forcing again and finalizing (kill unconfirmed)",
-                    )
-                    stopping.destroyForcibly()
-                } else {
-                    store.log("supervisor", "stop deadline: finalizing, exit event lost")
-                }
+        // Verification backstop (ChildTerminationPolicy): the
+        // waiter thread's exit event is the fast path, but it can
+        // be lost or dropped as stale, and SIGKILL itself is not
+        // proof of death. Verify on a bounded schedule; never
+        // finalize clean -- IDLE, shutdown, deferred respawn --
+        // while this child is still alive.
+        if (stopVerifyFor !== stopping) {
+            stopVerifyFor = stopping
+            executor.schedule(
+                { verifyStop(stopping, rechecksDone = 0) },
+                SupervisorPolicy.STOP_GRACE_MS +
+                    ChildTerminationPolicy.VERIFY_MARGIN_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    // Executor thread. One verification round for a stopping
+    // child; see ChildTerminationPolicy for the verdict contract.
+    // Parent process only: PRoot tracee death is not observed
+    // here and is not claimed.
+    private fun verifyStop(proc: Process, rechecksDone: Int) {
+        if (destroyed || snapshot.state != SupervisorState.STOPPING ||
+            child !== proc
+        ) {
+            // Exit path or onDestroy already owns finalization.
+            if (stopVerifyFor === proc) stopVerifyFor = null
+            return
+        }
+        when (ChildTerminationPolicy.verdict(proc.isAlive, rechecksDone)) {
+            ChildTerminationPolicy.StopVerdict.FINALIZE_CLEAN -> {
+                stopVerifyFor = null
                 child = null
                 update {
                     it.copy(
+                        childKind = ChildKind.NONE,
                         childPid = -1,
-                        detail = "stop finalized by deadline",
+                        detail = "stop verified: child dead",
                     )
                 }
+                store.log("supervisor", "stop verified: child dead")
+                // Deferred start (if any) runs inside finalizeStop
+                // only now that the old child is confirmed dead:
+                // never two child trees.
                 finalizeStop()
             }
-        }, SupervisorPolicy.STOP_GRACE_MS +
-            SupervisorPolicy.STOP_FINALIZE_MARGIN_MS, TimeUnit.MILLISECONDS)
-        // Waiter thread posts the exit; handleChildExit finalizes
-        // early by process identity.
-    }
+            ChildTerminationPolicy.StopVerdict.RECHECK_UNCONFIRMED -> {
+                proc.destroyForcibly()
+                update {
+                    it.copy(
+                        detail = "stop unconfirmed: child pid=${it.childPid} " +
+                            "still alive after SIGKILL " +
+                            "(recheck ${rechecksDone + 1}/" +
+                            "${ChildTerminationPolicy.MAX_RECHECKS})",
+                    )
+                }
+                store.log(
+                    "supervisor",
+                    "stop unconfirmed: child still alive after SIGKILL, " +
+                        "re-killing and re-checking",
+                )
+                executor.schedule(
+                    { verifyStop(proc, rechecksDone + 1) },
+                    ChildTerminationPolicy.RECHECK_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+            }
+            ChildTerminationPolicy.StopVerdict.FAIL_UNCONFIRMED -> {
+                stopVerifyFor = null
+                proc.destroyForcibly()
+                // child reference and persisted pid are retained
+                // on purpose: onDestroy re-kills via the reference,
+                // and a later process can sweep by the pid. FAILED
+                // with the kill unconfirmed -- not clean IDLE.
+                store.log(
+                    "supervisor",
+                    "stop failed unconfirmed: child still alive after " +
+                        "SIGKILL bound exhausted",
+                )
+                transition(
+                    SupervisorState.FAILED,
+                    "stop unconfirmed: child still alive after SIGKILL",
+                )
+                shutdownService()
+            }
+        }
 
     // STOPPING (or a stopped child exit) has completed: land in
     // IDLE, then run a deferred start if one recorded intent
     // during the stop, else shut the service down.
     private fun finalizeStop() {
+        stopVerifyFor = null
         if (snapshot.state != SupervisorState.IDLE) {
             transition(SupervisorState.IDLE, "stop finalized")
         }
@@ -383,6 +437,10 @@ class SupervisorService : Service() {
     }
 
     private fun spawnChild() {
+        if (destroyed) {
+            store.log("supervisor", "spawn refused: service destroyed")
+            return
+        }
         val gen = generation
         // Pre-spawn sweep: a live owned child here means an earlier
         // invariant broke. Kill it and take the backoff path so the
@@ -460,6 +518,17 @@ class SupervisorService : Service() {
         // never leak a second daemon tree.
         var owned = false
         try {
+            if (destroyed) {
+                // Forked while onDestroy ran (see [child]): kill
+                // the just-spawned child, schedule nothing.
+                store.log(
+                    "supervisor",
+                    "service destroyed during spawn, killing child",
+                )
+                proc.destroyForcibly()
+                child = null
+                return
+            }
             childStartedAtMs = System.currentTimeMillis()
             spawnsThisSession++
             val pid = pidOf(proc)
@@ -520,6 +589,13 @@ class SupervisorService : Service() {
         exitCode: Int,
         spawnFailure: Boolean = false,
     ) {
+        if (destroyed) {
+            // Queued before onDestroy shut the executor down:
+            // scheduling a backoff now would throw or resurrect
+            // supervision behind a dead service.
+            store.log("supervisor", "child exit after destroy ignored")
+            return
+        }
         // Identity, not generation: the exit stop is waiting for
         // carries the spawn-time generation that stop itself bumped,
         // and dropping it as stale wedged STOPPING forever. An exit
