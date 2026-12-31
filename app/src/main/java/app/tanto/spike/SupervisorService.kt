@@ -418,7 +418,8 @@ class SupervisorService : Service() {
                 shutdownService()
             }
         }
-
+    }
+    
     // STOPPING (or a stopped child exit) has completed: land in
     // IDLE, then run a deferred start if one recorded intent
     // during the stop, else shut the service down.
