@@ -7,7 +7,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
 
@@ -479,8 +483,15 @@ private fun httpDownload(url: String, rangeHeader: String?): DownloadResponse {
  * APK for one archive format. Safety rules:
  *  - entry paths must normalize inside the destination (no absolute
  *    paths, no ".." escapes) or the whole extraction aborts;
- *  - a symlinked parent can never redirect a write outside: the
- *    canonical parent must stay inside the destination;
+ *  - a symlinked parent can never redirect a write outside:
+ *    parent components are resolved one by one without following
+ *    symlinks (never recursive mkdirs() on an archive path), a
+ *    symlinked component is only traversed when its canonical
+ *    target stays inside the destination, and containment is
+ *    re-checked immediately before each creation. Symlink leaves
+ *    themselves may still point anywhere (guest-absolute links
+ *    such as bin/sh -> /usr/bin/sh are legitimate rootfs content;
+ *    they are created, never traversed, by the extractor);
  *  - device/fifo entries are skipped (PRoot binds host /dev);
  *  - entry-count and extracted-byte caps abort a hostile archive.
  * Ownership is not applied (single-uid app storage; PRoot fake-root
@@ -557,14 +568,27 @@ object TarGzExtractor {
                     }
                     throw PackException("tar entry escapes destination: $rawPath")
                 }
-                val target = File(destCanon, rel)
-                ensureParentInside(destCanon, target)
+                val parts = rel.split('/')
+                val parentParts = parts.dropLast(1)
+                val leaf = parts.last()
 
                 when (type) {
                     '5' -> { // directory
+                        val parent = resolveParentDir(destCanon, parentParts, rel)
+                        val target = File(parent, leaf)
                         deleteIfSymlinkOrFile(target)
-                        if (!target.isDirectory && !target.mkdirs() && !target.isDirectory) {
-                            throw PackException("cannot create dir $rel")
+                        ensureContained(destCanon, parent, rel)
+                        if (!Files.isDirectory(
+                                target.toPath(), LinkOption.NOFOLLOW_LINKS,
+                            )
+                        ) {
+                            if (Files.exists(
+                                    target.toPath(), LinkOption.NOFOLLOW_LINKS,
+                                )
+                            ) {
+                                throw PackException("cannot create dir $rel")
+                            }
+                            Files.createDirectory(target.toPath())
                         }
                         dirModes += target to mode
                         skipEntry(input, size)
@@ -577,9 +601,18 @@ object TarGzExtractor {
                         if (bytes > MAX_EXTRACTED_BYTES) {
                             throw PackException("extracted byte cap exceeded")
                         }
-                        target.parentFile?.mkdirs()
-                        ensureParentInside(destCanon, target)
+                        val parent = resolveParentDir(destCanon, parentParts, rel)
+                        val target = File(parent, leaf)
                         deleteIfSymlinkOrFile(target)
+                        ensureContained(destCanon, parent, rel)
+                        if (Files.exists(
+                                target.toPath(), LinkOption.NOFOLLOW_LINKS,
+                            )
+                        ) {
+                            throw PackException(
+                                "tar file target exists and is not a file: $rel"
+                            )
+                        }
                         writeEntry(input, target, size)
                         applyMode(target, mode)
                         files++
@@ -587,13 +620,14 @@ object TarGzExtractor {
                     '2' -> { // symlink: target may be guest-absolute
                         skipEntry(input, size)
                         if (rawLink.isEmpty()) { skipped++; continue }
-                        target.parentFile?.mkdirs()
-                        ensureParentInside(destCanon, target)
-                        if (Files.exists(target.toPath()) ||
-                            Files.isSymbolicLink(target.toPath())
-                        ) {
-                            target.deleteRecursively()
-                        }
+                        val parent = resolveParentDir(destCanon, parentParts, rel)
+                        val target = File(parent, leaf)
+                        // Never deleteRecursively() here: it follows a
+                        // symlinked leaf (or a symlinked child of a
+                        // replaced directory) and would delete content
+                        // outside the destination.
+                        deleteTreeNoFollow(target)
+                        ensureContained(destCanon, parent, rel)
                         Files.createSymbolicLink(target.toPath(), File(rawLink).toPath())
                     }
                     '1' -> { // hardlink: materialize as a copy
@@ -602,24 +636,47 @@ object TarGzExtractor {
                             ?: throw PackException("hardlink escapes destination: $rawLink")
                         val source = File(destCanon, linkRel)
                         if (!source.isFile ||
-                            !source.canonicalFile.path.startsWith(destCanon.path + "/")
+                            !isInside(destCanon, source.canonicalFile) ||
+                            source.canonicalFile == destCanon
                         ) {
-                            throw PackException("hardlink source missing/outside: $rawLink")
+                            throw PackException(
+                                "hardlink source escapes destination or is missing: $rawLink"
+                            )
                         }
                         bytes += source.length()
                         if (bytes > MAX_EXTRACTED_BYTES) {
                             throw PackException("extracted byte cap exceeded")
                         }
-                        target.parentFile?.mkdirs()
-                        ensureParentInside(destCanon, target)
+                        val parent = resolveParentDir(destCanon, parentParts, rel)
+                        val target = File(parent, leaf)
                         deleteIfSymlinkOrFile(target)
-                        source.inputStream().use { src ->
-                            FileOutputStream(target).use { src.copyTo(it) }
+                        ensureContained(destCanon, parent, rel)
+                        if (Files.exists(
+                                target.toPath(), LinkOption.NOFOLLOW_LINKS,
+                            )
+                        ) {
+                            throw PackException(
+                                "tar file target exists and is not a file: $rel"
+                            )
+                        }
+                        FileChannel.open(
+                            target.toPath(),
+                            StandardOpenOption.CREATE_NEW,
+                            StandardOpenOption.WRITE,
+                        ).use { channel ->
+                            val out = Channels.newOutputStream(channel)
+                            source.inputStream().use { src -> src.copyTo(out) }
+                            out.flush()
+                            channel.force(true)
                         }
                         applyMode(target, mode)
                         files++
                     }
                     else -> { // device, fifo, etc: PRoot binds host /dev
+                        // Creates nothing, but an entry addressed
+                        // through a symlinked parent escaping the
+                        // destination still aborts the extraction.
+                        checkExistingParentInside(destCanon, parentParts, rel)
                         skipEntry(input, size)
                         skipped++
                     }
@@ -629,7 +686,15 @@ object TarGzExtractor {
         // Directory modes last, deepest first, so a read-only dir in
         // the archive cannot block extraction of its own children.
         for ((dir, mode) in dirModes.sortedByDescending { it.first.path.length }) {
-            applyMode(dir, mode)
+            // A later entry may have replaced a component of this
+            // path with a symlink; the recorded directory no longer
+            // exists at this path, so its mode is moot. Never chmod
+            // through the link.
+            if (!hasSymlinkComponents(destCanon, dir) &&
+                Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                applyMode(dir, mode)
+            }
         }
         return Stats(entries, files, bytes, skipped)
     }
@@ -638,28 +703,197 @@ object TarGzExtractor {
     fun normalizeEntryPath(raw: String): String? {
         var path = raw.trim()
         while (path.startsWith("./")) path = path.removePrefix("./")
-        if (path.startsWith("/") || path.contains('\\')) return null
+        if (path.startsWith("/") || path.contains('\\') ||
+            path.contains('\u0000')
+        ) {
+            return null
+        }
         val parts = path.split('/').filter { it.isNotEmpty() && it != "." }
         if (parts.isEmpty() || parts.any { it == ".." }) return null
         return parts.joinToString("/")
     }
 
-    private fun ensureParentInside(destCanon: File, target: File) {
-        val parent = target.parentFile ?: return
-        // Only an existing parent can redirect through a symlink.
-        if (parent.exists()) {
-            val canon = parent.canonicalFile
-            if (canon != destCanon && !canon.path.startsWith(destCanon.path + "/")) {
-                throw PackException("tar entry parent escapes destination: ${target.path}")
+    private fun isInside(destCanon: File, file: File): Boolean {
+        if (file == destCanon) return true
+        val prefix = if (destCanon.path == "/") "/" else destCanon.path + "/"
+        return file.path.startsWith(prefix)
+    }
+
+    /**
+     * Resolve (creating as needed) the parent directory for an
+     * entry, one component at a time, without ever following a
+     * symlink through a filesystem mutation:
+     *  - a missing component is created with a single
+     *    createDirectory under the already-verified parent;
+     *  - an existing real directory is descended into;
+     *  - a symlinked component is traversed only when its
+     *    canonical target stays inside the destination, and the
+     *    walk continues from that canonical path (so later
+     *    components are created at the real location, never
+     *    through the link);
+     *  - anything else (regular file, fifo, ...) aborts.
+     * The previous mkdirs()-then-recheck order created directories
+     * outside the destination before the recheck could throw, and
+     * directory entries were never rechecked at all.
+     */
+    private fun resolveParentDir(
+        destCanon: File,
+        parentParts: List<String>,
+        rel: String,
+    ): File {
+        ensureDestDir(destCanon)
+        var current = destCanon
+        for (part in parentParts) {
+            val next = File(current, part)
+            current = when {
+                Files.isSymbolicLink(next.toPath()) -> {
+                    val canon = next.canonicalFile
+                    if (!isInside(destCanon, canon)) {
+                        throw PackException(
+                            "tar entry parent escapes destination: $rel"
+                        )
+                    }
+                    createCanonicalDir(destCanon, canon, rel)
+                }
+                Files.isDirectory(next.toPath(), LinkOption.NOFOLLOW_LINKS) -> next
+                Files.exists(next.toPath(), LinkOption.NOFOLLOW_LINKS) ->
+                    throw PackException(
+                        "tar entry parent is not a directory: $rel"
+                    )
+                else -> {
+                    Files.createDirectory(next.toPath())
+                    next
+                }
+            }
+        }
+        return current
+    }
+
+    /**
+     * Create a canonical (already symlink-resolved) directory
+     * inside the destination component by component. Existing
+     * components of a canonical path are real directories; a
+     * symlink here means an unresolvable loop, which aborts.
+     */
+    private fun createCanonicalDir(destCanon: File, canon: File, rel: String): File {
+        ensureDestDir(destCanon)
+        if (canon == destCanon) return destCanon
+        val relPath = destCanon.toPath().relativize(canon.toPath())
+        var current = destCanon
+        for (i in 0 until relPath.nameCount) {
+            val next = File(current, relPath.getName(i).toString())
+            current = when {
+                Files.isSymbolicLink(next.toPath()) ->
+                    throw PackException(
+                        "tar entry parent escapes destination: $rel"
+                    )
+                Files.isDirectory(next.toPath(), LinkOption.NOFOLLOW_LINKS) -> next
+                Files.exists(next.toPath(), LinkOption.NOFOLLOW_LINKS) ->
+                    throw PackException(
+                        "tar entry parent is not a directory: $rel"
+                    )
+                else -> {
+                    Files.createDirectory(next.toPath())
+                    next
+                }
+            }
+        }
+        return current
+    }
+
+    private fun ensureDestDir(destCanon: File) {
+        if (Files.isDirectory(destCanon.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return
+        }
+        if (Files.exists(destCanon.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw PackException(
+                "extract destination is not a directory: ${destCanon.path}"
+            )
+        }
+        // The destination itself is caller-chosen (staging under
+        // filesDir), not archive-controlled, so creating its
+        // missing ancestors here is not an archive path operation.
+        Files.createDirectories(destCanon.toPath())
+    }
+
+    /** Final containment re-check immediately before a creation. */
+    private fun ensureContained(destCanon: File, parent: File, rel: String) {
+        if (Files.isSymbolicLink(parent.toPath()) ||
+            !isInside(destCanon, parent.canonicalFile)
+        ) {
+            throw PackException("tar entry parent escapes destination: $rel")
+        }
+    }
+
+    /**
+     * For entries that create nothing: walk existing parent
+     * components and abort if a symlinked component escapes.
+     * A missing or non-directory component ends the walk, since
+     * nothing beneath it can exist.
+     */
+    private fun checkExistingParentInside(
+        destCanon: File,
+        parentParts: List<String>,
+        rel: String,
+    ) {
+        var current = destCanon
+        for (part in parentParts) {
+            val next = File(current, part)
+            current = when {
+                Files.isSymbolicLink(next.toPath()) -> {
+                    val canon = next.canonicalFile
+                    if (!isInside(destCanon, canon)) {
+                        throw PackException(
+                            "tar entry parent escapes destination: $rel"
+                        )
+                    }
+                    canon
+                }
+                Files.isDirectory(next.toPath(), LinkOption.NOFOLLOW_LINKS) -> next
+                else -> return
             }
         }
     }
 
+    private fun hasSymlinkComponents(destCanon: File, dir: File): Boolean {
+        val relPath = destCanon.toPath().relativize(dir.toPath())
+        var current = destCanon
+        for (i in 0 until relPath.nameCount) {
+            current = File(current, relPath.getName(i).toString())
+            if (Files.isSymbolicLink(current.toPath())) return true
+        }
+        return false
+    }
+
     private fun deleteIfSymlinkOrFile(target: File) {
-        if (Files.isSymbolicLink(target.toPath())) {
+        if (Files.isSymbolicLink(target.toPath()) ||
+            Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) {
             Files.delete(target.toPath())
-        } else if (target.isFile) {
-            target.delete()
+        }
+    }
+
+    /**
+     * Delete a leaf (or a real directory tree) without following
+     * any symlink: symlinked children are unlinked, never
+     * descended into. Iterative, so archive-deep trees cannot
+     * overflow the stack.
+     */
+    private fun deleteTreeNoFollow(target: File) {
+        if (!Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        val stack = mutableListOf(target)
+        val dirs = mutableListOf<File>()
+        while (stack.isNotEmpty()) {
+            val current = stack.removeAt(stack.lastIndex)
+            if (Files.isDirectory(current.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                dirs += current
+                current.listFiles()?.forEach { stack += it }
+            } else {
+                Files.delete(current.toPath())
+            }
+        }
+        for (dir in dirs.asReversed()) {
+            Files.delete(dir.toPath())
         }
     }
 
@@ -737,7 +971,14 @@ object TarGzExtractor {
     private fun writeEntry(input: InputStream, target: File, size: Long) {
         var remaining = size
         val buf = ByteArray(64 * 1024)
-        FileOutputStream(target).use { out ->
+        // CREATE_NEW refuses to open through an existing leaf,
+        // including a dangling symlink, instead of following it.
+        FileChannel.open(
+            target.toPath(),
+            StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.WRITE,
+        ).use { channel ->
+            val out = Channels.newOutputStream(channel)
             while (remaining > 0) {
                 val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
                 if (n < 0) throw PackException("truncated tar file ${target.name}")
@@ -745,7 +986,7 @@ object TarGzExtractor {
                 remaining -= n
             }
             out.flush()
-            out.fd.sync()
+            channel.force(true)
         }
         skipBytes(input, padded(size) - size)
     }
