@@ -140,6 +140,10 @@ object SupervisorPolicy {
         ),
         SupervisorState.STOPPING to setOf(
             SupervisorState.IDLE, SupervisorState.STARTING,
+            // Phase A2: stop bound exhausted with the child still
+            // alive lands in FAILED (kill unconfirmed), never a
+            // clean IDLE over a live child. See ChildTermination.
+            SupervisorState.FAILED,
         ),
         SupervisorState.FAILED to setOf(
             SupervisorState.STARTING, SupervisorState.IDLE,
