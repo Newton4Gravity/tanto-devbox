@@ -38,7 +38,7 @@ class DaemonChildTest {
         }
 
         fun writeBootstrapMarker(id: String) {
-            File(layout.state, BootstrapScript.MARKER_NAME)
+            File(layout.guestState, BootstrapScript.MARKER_NAME)
                 .writeText("pack=$id\nversion=${BootstrapScript.VERSION}\n")
         }
 
@@ -90,12 +90,22 @@ class DaemonChildTest {
         for (bind in listOf(
             "${f.layout.home.absolutePath}:/root",
             "${f.layout.workspaces.absolutePath}:/workspaces",
-            "${f.layout.state.absolutePath}:/state",
+            "${f.layout.guestState.absolutePath}:/state",
             "${f.layout.tmp.absolutePath}:/tmp",
             "/dev", "/proc", "/sys",
         )) {
             assertTrue("missing bind $bind in ${spec.argv}", spec.argv.contains(bind))
         }
+        // SupervisorStore dir (layout.state) is host-only: no bind
+        // may expose it or anything under it to the guest.
+        assertFalse(
+            "supervisor state must not be bound: ${spec.argv}",
+            spec.argv.any {
+                it == f.layout.state.absolutePath ||
+                    it.startsWith(f.layout.state.absolutePath + "/") ||
+                    it.startsWith(f.layout.state.absolutePath + ":")
+            },
+        )
         // Guest leader execs sleep: one guest process, no shell
         // grandchild left behind the supervised tree.
         assertFalse(spec.argv.contains("--"))
@@ -156,7 +166,7 @@ class DaemonChildTest {
     }
 
     @Test fun refusesWithoutBootstrapMarker() = withFixture { f ->
-        File(f.layout.state, BootstrapScript.MARKER_NAME).delete()
+        File(f.layout.guestState, BootstrapScript.MARKER_NAME).delete()
         val reason = f.refusedReason()
         assertTrue(reason.contains("bootstrap marker missing/stale"))
         assertTrue(reason.contains("run the bootstrap child"))

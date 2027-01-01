@@ -16,8 +16,10 @@ import kotlin.concurrent.thread
 // The script is idempotent: every step is safe to re-run after a
 // kill at any point. It creates every directory the daemon assumes,
 // self-repairs dpkg state left by an interrupted package operation,
-// and only then writes its done-marker (in /state, outside the
-// rootfs, so a rootfs swap re-runs bootstrap against kept state).
+// and only then writes its done-marker (in guest /state, the
+// dedicated guest-state dir outside the rootfs — never the
+// host-only SupervisorStore dir — so a rootfs swap re-runs
+// bootstrap against kept guest state).
 // It installs nothing: package installation is a later slice, so a
 // cold bootstrap is bounded and measurable on its own.
 
@@ -114,7 +116,7 @@ class BootstrapRunner(
     private val manifest: PackManifest = UbuntuPackPin.MANIFEST,
 ) {
     fun isDone(): Boolean {
-        val marker = File(layout.state, BootstrapScript.MARKER_NAME)
+        val marker = File(layout.guestState, BootstrapScript.MARKER_NAME)
         return BootstrapScript.isDone(
             if (marker.isFile) marker.readText() else null, manifest.id,
         )
@@ -157,13 +159,23 @@ class BootstrapRunner(
 
         // Drain concurrently with a bounded tail: readText() before
         // waitFor would block past the timeout on a hung child.
+        // Bounded line allocation + redaction (Phase A4): the tail
+        // is shown in the UI, so it gets the same treatment as
+        // the durable child log. No rate limit here: bootstrap
+        // output is bursty (apt) and only the tail is retained.
         val buf = StringBuilder()
+        val sanitizer = ChildLogSanitizer()
         val drain = thread(isDaemon = true) {
             try {
-                process.inputStream.bufferedReader().forEachLine { line ->
-                    synchronized(buf) {
-                        buf.append(line).append('\n')
-                        if (buf.length > 8192) buf.delete(0, buf.length - 8192)
+                BoundedChildLines.read(process.inputStream) { raw, truncated ->
+                    val line = sanitizer.sanitize(raw, truncated)
+                    if (line != null) {
+                        synchronized(buf) {
+                            buf.append(line).append('\n')
+                            if (buf.length > 8192) {
+                                buf.delete(0, buf.length - 8192)
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {

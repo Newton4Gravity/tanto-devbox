@@ -14,6 +14,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
@@ -682,9 +683,43 @@ class SupervisorService : Service() {
 
     private fun drainChild(proc: Process) {
         thread(name = "tanto-child-drain", isDaemon = true) {
+            // Child output is untrusted: bounded line allocation,
+            // stateful redaction, and a rate limit so a flooding
+            // child cannot OOM the supervisor, evict its own
+            // evidence trail, or force unbounded fsyncs. Drops
+            // are counted and reported, never silent.
+            val sanitizer = ChildLogSanitizer()
+            val limiter = ChildLogRateLimiter()
             try {
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    if (proc === child) store.log("child", line)
+                // Stale check by process identity (PR #6), not
+                // generation: stop bumps generation while this
+                // child is still the owned one, and its final
+                // lines (and the drop report) must not be lost.
+                BoundedChildLines.read(proc.inputStream) { raw, truncated ->
+                    val line = sanitizer.sanitize(raw, truncated)
+                    if (line != null && proc === child) {
+                        // Monotonic clock: a wall-clock correction
+                        // must not hold a full rate-limit window
+                        // open and suppress child logs.
+                        val decision = limiter.tryEmit(
+                            SystemClock.elapsedRealtime(),
+                        )
+                        if (decision.droppedToReport > 0) {
+                            store.log(
+                                "child",
+                                "log rate limit: dropped " +
+                                    "${decision.droppedToReport} lines",
+                            )
+                        }
+                        if (decision.emit) store.log("child", line)
+                    }
+                }
+                val dropped = limiter.drainDropped()
+                if (dropped > 0 && proc === child) {
+                    store.log(
+                        "child",
+                        "log rate limit: dropped $dropped lines",
+                    )
                 }
             } catch (_: Exception) {
                 // Stream closes when the child dies; exit path logs it.

@@ -68,8 +68,11 @@ matching the pinned PRoot build.
 
 Layout under `filesDir`: `pack/` (archive + part), `rootfs/`
 (current), `rootfs.prev/` (rollback slot), `rootfs.staging/`
-(extraction target), and `home/`, `workspaces/`, `state/`
-(incl. `state/tmp`, `state/cache`) **outside** the rootfs,
+(extraction target), and `home/`, `workspaces/`, `guest-state/`
+(incl. `guest-state/tmp`, `guest-state/cache`) **outside** the rootfs.
+The supervisor's own `state/` (SupervisorStore snapshot + log) is
+host-only and is never bind-mounted into the guest; guest `/state`
+is the dedicated `guest-state/` dir,
 bind-mounted into the guest. A rootfs wipe/swap/rollback cannot
 take user state with it.
 
@@ -93,12 +96,12 @@ presents uid 0). Modes are best-effort, directory modes last.
 ## PRoot argv
 
 `libproot.so -0 -r <rootfs> -b /dev -b /proc -b /sys
--b <home>:/root -b <workspaces>:/workspaces -b <state>:/state
--b <state/tmp>:/tmp -b <state/cache>:/root/.cache -w /root -- <cmd>`
+-b <home>:/root -b <workspaces>:/workspaces -b <guest-state>:/state
+-b <guest-state/tmp>:/tmp -b <guest-state/cache>:/root/.cache -w /root -- <cmd>`
 
 Env: `HOME=/root`, `USER`/`LOGNAME=root`, guest `PATH`,
 `TERM=xterm-256color`, `LANG=C.UTF-8`, `TMPDIR=/tmp`,
-`PROOT_TMP_DIR=<state/tmp>` (host scratch, created before launch,
+`PROOT_TMP_DIR=<guest-state/tmp>` (host scratch, created before launch,
 outside the swappable rootfs), and `PROOT_LOADER` naming the
 shipped loader whenever the pin provides one (embedded-loader
 extraction is W^X-blocked). Guest command must be an absolute guest
@@ -161,8 +164,8 @@ On-device (manual; evidence = pack card status line + log):
    rollback returns the prior rootfs; rollback again returns the
    newer one; files placed in `/state` and `/workspaces` survive
    every swap.
-5. Rootfs wipe (delete `rootfs/` + `rootfs.prev/`, keep `state/`):
-   re-install + re-bootstrap succeeds, state intact.
+5. Rootfs wipe (delete `rootfs/` + `rootfs.prev/`, keep `state/` +
+   `guest-state/`): re-install + re-bootstrap succeeds, state intact.
 6. Phantom-killer: bootstrap runs as a single session tree (one
    PRoot child, no orphaned grandchildren after exit/timeout).
 

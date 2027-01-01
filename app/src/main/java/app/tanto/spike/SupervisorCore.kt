@@ -316,7 +316,7 @@ object ChildResolver {
                     "(sh=$guestSh sleep=$guestSleep); reinstall the pinned pack"
             )
         }
-        val marker = File(layout.state, BootstrapScript.MARKER_NAME)
+        val marker = File(layout.guestState, BootstrapScript.MARKER_NAME)
         val bootstrapDone = try {
             BootstrapScript.isDone(
                 if (marker.isFile) marker.readText() else null, manifest.id,
@@ -389,17 +389,80 @@ object DaemonOrphan {
 
 // Log redaction: supervisor lines carry no secrets by construction, but
 // drained child output is untrusted text. Scrub obvious credential
-// shapes before anything reaches the durable log.
+// shapes before anything reaches the durable log. This is a
+// best-effort scrubber, not a guarantee: an unlabelled secret in a
+// novel format will pass, so the real rules are to never log env
+// values or secret-bearing argv in the first place (callers log
+// argv0/kind/pid only) and to treat the log as sensitive anyway.
+// Multi-line shapes (PEM blocks, bare key then value) are handled
+// statefully by ChildLogSanitizer; a PEM block embedded in one
+// message is also scrubbed here.
 object LogRedactor {
-    private val patterns = listOf(
-        Regex("(?i)(bearer)\\s+\\S+"),
-        Regex("(?i)\\b(token|password|passwd|secret|api[_-]?key|authorization)\\s*[:=]\\s*\\S+"),
+    // Bound regex work on hostile input; anything past this is
+    // truncated by the caller to MAX_LINE_CHARS regardless, and a
+    // secret straddling that cap starts well inside this window.
+    const val MAX_INPUT_CHARS = 8_192
+
+    private val pemBlock = Regex(
+        "(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----" +
+            ".*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    )
+    private val pemUnterminated = Regex(
+        "(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*",
+    )
+    private val urlUserinfo =
+        Regex("(?i)\\b([a-z][a-z0-9+.-]{1,31}://)[^\\s/@:]+:[^\\s/@]+@")
+    private val cookieHeader =
+        Regex("(?i)\\b(set-cookie|cookie)(\\s*:\\s*).*")
+    private val authScheme = Regex("(?i)\\b(bearer|basic)\\s+\\S+")
+    private val knownTokens = listOf(
+        Regex("\\bgh[pousr]_[A-Za-z0-9]{20,}\\b"),
+        Regex("\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"),
+        Regex("\\bglpat-[A-Za-z0-9_\\-]{20,}\\b"),
+        Regex("\\bsk-(?:ant-)?[A-Za-z0-9_\\-]{20,}\\b"),
+        Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"),
+        Regex("\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b"),
+        Regex("\\bAIza[A-Za-z0-9_\\-]{35}\\b"),
+        // JWT: header.payload.signature, base64url segments.
+        Regex(
+            "\\beyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}" +
+                "\\.[A-Za-z0-9_\\-]{8,}\\b",
+        ),
+    )
+    // Env/header style compound names: AWS_SECRET_ACCESS_KEY=...,
+    // X-Api-Key: ..., my-refresh-token=...
+    private val compoundKeyValue = Regex(
+        "(?i)\\b([a-z0-9]+(?:[_-][a-z0-9]+)*[_-]" +
+            "(?:secret|token|password|passwd|api[_-]?key|" +
+            "private[_-]?key|credentials?)" +
+            "(?:[_-][a-z0-9]+)*)\\s*[:=]\\s*" +
+            "(?:\"[^\"]*\"|'[^']*'|\\S+)",
+    )
+    // Bare keys, quoted or JSON style: token=..., "password": "..."
+    private val keyValue = Regex(
+        "(?i)[\"']?\\b(access[_-]?token|refresh[_-]?token|" +
+            "id[_-]?token|api[_-]?key|client[_-]?secret|" +
+            "private[_-]?key|password|passwd|pwd|secret|token|" +
+            "authorization|credentials?|auth)[\"']?\\s*[:=]\\s*" +
+            "(?:\"[^\"]*\"|'[^']*'|\\S+)",
     )
 
     fun redact(line: String): String {
-        var out = line
-        out = patterns[0].replace(out) { "${it.groupValues[1]} [redacted]" }
-        out = patterns[1].replace(out) { "${it.groupValues[1]}=[redacted]" }
+        var out = line.take(MAX_INPUT_CHARS)
+        out = pemBlock.replace(out, "[redacted private key]")
+        out = pemUnterminated.replace(out, "[redacted private key]")
+        out = urlUserinfo.replace(out) { "${it.groupValues[1]}[redacted]@" }
+        for (pattern in knownTokens) {
+            out = pattern.replace(out, "[redacted]")
+        }
+        out = cookieHeader.replace(out) {
+            "${it.groupValues[1]}${it.groupValues[2]}[redacted]"
+        }
+        out = authScheme.replace(out) { "${it.groupValues[1]} [redacted]" }
+        out = compoundKeyValue.replace(out) {
+            "${it.groupValues[1]}=[redacted]"
+        }
+        out = keyValue.replace(out) { "${it.groupValues[1]}=[redacted]" }
         return out
     }
 }
