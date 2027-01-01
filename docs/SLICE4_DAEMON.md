@@ -2,7 +2,7 @@
 
 The Slice 2 supervisor's supervised child now points at the
 installed Slice 3 Ubuntu rootfs via `ProotArgv`, replacing the
-placeholder PRoot guest (`-r / -- /system/bin/sleep`). No workflow
+placeholder PRoot guest (`-r / /system/bin/sleep`). No workflow
 change: the existing CI builds PRoot and runs `testDebugUnitTest`.
 
 ## Child
@@ -10,7 +10,7 @@ change: the existing CI builds PRoot and runs `testDebugUnitTest`.
 `libproot.so -0 --kill-on-exit -r <filesDir/rootfs> -b /dev
 -b /proc -b /sys -b <home>:/root -b <workspaces>:/workspaces
 -b <guest-state>:/state -b <guest-state/tmp>:/tmp -b <guest-state/cache>:/root/.cache
--w /root -- /bin/sh -c 'echo tanto-daemon-ready; exec /usr/bin/sleep 86400'`
+-w /root /bin/sh -c 'echo tanto-daemon-ready; exec /usr/bin/sleep 86400'`
 
 Env is exactly the `ProotArgv` env bootstrap uses (`HOME=/root`,
 guest `PATH`, `PROOT_TMP_DIR=<guest-state/tmp>`, `PROOT_LOADER` naming

@@ -244,6 +244,34 @@ class UbuntuPackTest {
         return out.toByteArray()
     }
 
+    /** pax extended header carrying a path override for the next entry. */
+    private fun paxPathEntry(path: String): Triple<String, ByteArray, Char> {
+        val record = "path=$path\n"
+        var len = record.length + 2
+        while (len.toString().length + 1 + record.length != len) {
+            len = len.toString().length + 1 + record.length
+        }
+        return Triple("pax_header", "$len $record".toByteArray(), 'x')
+    }
+
+    /** GNU long-name header carrying the next entry's real path. */
+    private fun gnuLongNameEntry(path: String): Triple<String, ByteArray, Char> =
+        Triple("././@LongLink", (path + "\u0000").toByteArray(), 'L')
+
+    private fun assertExtractEscapes(bytes: ByteArray, dir: File, dest: File) {
+        val archive = File(dir, "evil-${System.nanoTime()}.tar.gz")
+            .apply { writeBytes(bytes) }
+        try {
+            TarGzExtractor.extract(archive, dest)
+            fail("expected escape rejection")
+        } catch (e: PackException) {
+            assertTrue(
+                "unexpected message: ${e.message}",
+                e.message!!.contains("escapes"),
+            )
+        }
+    }
+
     private fun rootfsTar(marker: String): ByteArray = tarGz(
         listOf(
             Triple("./etc/", ByteArray(0), '5'),
@@ -348,6 +376,367 @@ class UbuntuPackTest {
         }
     }
 
+    @Test fun symlinkedParentNestedDirCreatesNothingOutside() {
+        // Regression: a directory entry beneath a symlinked parent
+        // used to mkdirs() through the link, creating directories
+        // outside the destination with no recheck at all.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        Triple("./link/sub/deep/", ByteArray(0), '5'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "sub").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun symlinkedParentNestedFileCreatesNoOutsideDirectory() {
+        // Regression: a file entry beneath a symlinked parent used
+        // to mkdirs() the parent (creating outside/sub) before the
+        // containment recheck threw.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        Triple("./link/sub/evil.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "sub").exists())
+            assertFalse(File(outside, "evil.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun preExistingSymlinkedParentCannotRedirectWritesOutside() {
+        // The symlink need not come from the archive: a link already
+        // sitting in the destination must not redirect creation.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            Files.createSymbolicLink(
+                File(dest, "link").toPath(), outside.toPath(),
+            )
+            File(dest, "real").mkdirs()
+            Files.createSymbolicLink(
+                File(dest, "real/link").toPath(), outside.toPath(),
+            )
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link/sub/evil.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./real/link/sub/", ByteArray(0), '5'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "sub").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun absoluteEntryPathCreatesNothingOutside() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple(
+                            File(outside, "evil.txt").absolutePath,
+                            "x".toByteArray(), '0',
+                        ),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "evil.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun paxPathCannotEscapeOrTraverseSymlinkedParent() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            // pax path override addressed through a symlinked parent.
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        paxPathEntry("link/sub/evil.txt"),
+                        Triple("./dummy.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            // pax path override with a traversal.
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        paxPathEntry("../evil.txt"),
+                        Triple("./dummy.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "sub").exists())
+            assertFalse(File(dir, "evil.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun gnuLongPathCannotTraverseSymlinkedParent() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        gnuLongNameEntry("link/sub/evil.txt"),
+                        Triple("./dummy.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        gnuLongNameEntry("../evil.txt"),
+                        Triple("./dummy.txt", "x".toByteArray(), '0'),
+                    )
+                ),
+                dir, dest,
+            )
+            assertFalse(File(outside, "sub").exists())
+            assertFalse(File(dir, "evil.txt").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun hardlinkCannotReadOrCreateOutside() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            File(outside, "secret.txt").writeText("secret")
+            // Source addressed through a symlinked parent.
+            val dest1 = File(dir, "dest1").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        Triple("./copy.txt", "link/secret.txt".toByteArray(), '1'),
+                    )
+                ),
+                dir, dest1,
+            )
+            assertFalse(File(dest1, "copy.txt").exists())
+            // Target addressed through a symlinked parent.
+            val dest2 = File(dir, "dest2").apply { mkdirs() }
+            assertExtractEscapes(
+                tarGz(
+                    listOf(
+                        Triple("./real.txt", "data".toByteArray(), '0'),
+                        Triple("./link", outside.absolutePath.toByteArray(), '2'),
+                        Triple("./link/sub/copy.txt", "real.txt".toByteArray(), '1'),
+                    )
+                ),
+                dir, dest2,
+            )
+            assertFalse(File(outside, "sub").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun symlinkReplacementNeverDeletesOutsideContent() {
+        // Regression: replacing an existing path with a symlink used
+        // deleteRecursively(), which follows a symlinked leaf (or a
+        // symlinked child of a replaced directory) and deletes the
+        // outside content it points at.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            File(outside, "keep.txt").writeText("keep")
+            val dest = File(dir, "dest").apply { mkdirs() }
+            val archive = File(dir, "a.tar.gz").apply {
+                writeBytes(
+                    tarGz(
+                        listOf(
+                            Triple("./a", outside.absolutePath.toByteArray(), '2'),
+                            Triple("./a", "/guest-target".toByteArray(), '2'),
+                            Triple("./tree/", ByteArray(0), '5'),
+                            Triple("./tree/inside.txt", "x".toByteArray(), '0'),
+                            Triple(
+                                "./tree/escape",
+                                outside.absolutePath.toByteArray(), '2',
+                            ),
+                            Triple("./tree", "/guest-tree".toByteArray(), '2'),
+                        )
+                    )
+                )
+            }
+            TarGzExtractor.extract(archive, dest)
+            assertEquals("keep", File(outside, "keep.txt").readText())
+            assertTrue(Files.isSymbolicLink(File(dest, "a").toPath()))
+            assertEquals(
+                "/guest-target",
+                Files.readSymbolicLink(File(dest, "a").toPath()).toString(),
+            )
+            assertTrue(Files.isSymbolicLink(File(dest, "tree").toPath()))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun dirModeIsNeverAppliedThroughReplacedSymlink() {
+        // A directory recorded for a deferred mode change, then
+        // replaced by a symlink to outside, must not chmod outside.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            File(outside, "keep.txt").writeText("keep")
+            val dest = File(dir, "dest").apply { mkdirs() }
+            val archive = File(dir, "a.tar.gz").apply {
+                writeBytes(
+                    tarGz(
+                        listOf(
+                            Triple("./a/", ByteArray(0), '5'),
+                            Triple("./a/b/", ByteArray(0), '5'),
+                            Triple(
+                                "./a", outside.absolutePath.toByteArray(), '2',
+                            ),
+                        )
+                    )
+                )
+            }
+            TarGzExtractor.extract(archive, dest)
+            assertTrue(Files.isSymbolicLink(File(dest, "a").toPath()))
+            assertFalse(File(outside, "b").exists())
+            assertEquals("keep", File(outside, "keep.txt").readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun internalSymlinkedParentStillExtractsInside() {
+        // Behavior preservation: addressing an entry through a
+        // symlink that stays inside the destination (usrmerge-style
+        // alias) still lands at the real in-destination location,
+        // and a guest-absolute symlink leaf is still created as-is.
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val dest = File(dir, "dest").apply { mkdirs() }
+            val archive = File(dir, "a.tar.gz").apply {
+                writeBytes(
+                    tarGz(
+                        listOf(
+                            Triple("./real/", ByteArray(0), '5'),
+                            Triple("./alias", "real".toByteArray(), '2'),
+                            Triple("./alias/hello.txt", "hi".toByteArray(), '0'),
+                            Triple("./alias/nested/deep.txt", "yo".toByteArray(), '0'),
+                            Triple("./sh", "/usr/bin/sh".toByteArray(), '2'),
+                        )
+                    )
+                )
+            }
+            TarGzExtractor.extract(archive, dest)
+            assertEquals("hi", File(dest, "real/hello.txt").readText())
+            assertEquals("yo", File(dest, "real/nested/deep.txt").readText())
+            assertEquals(
+                "/usr/bin/sh",
+                Files.readSymbolicLink(File(dest, "sh").toPath()).toString(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun fileEntryReplacingSymlinkLeafDoesNotFollowIt() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            val outside = File(dir, "outside").apply { mkdirs() }
+            val victim = File(outside, "victim.txt").apply { writeText("keep") }
+            val dest = File(dir, "dest").apply { mkdirs() }
+            val archive = File(dir, "a.tar.gz").apply {
+                writeBytes(
+                    tarGz(
+                        listOf(
+                            Triple(
+                                "./f", victim.absolutePath.toByteArray(), '2',
+                            ),
+                            Triple("./f", "new".toByteArray(), '0'),
+                        )
+                    )
+                )
+            }
+            TarGzExtractor.extract(archive, dest)
+            assertEquals("keep", victim.readText())
+            assertFalse(Files.isSymbolicLink(File(dest, "f").toPath()))
+            assertEquals("new", File(dest, "f").readText())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun deepNestedFileCreatesParentsComponentByComponent() {
+        val dir = Files.createTempDirectory("tanto-tar").toFile()
+        try {
+            // Destination itself does not exist yet.
+            val dest = File(dir, "dest")
+            val archive = File(dir, "a.tar.gz").apply {
+                writeBytes(
+                    tarGz(
+                        listOf(
+                            Triple(
+                                "./deep/nested/dir/file.txt",
+                                "data".toByteArray(), '0',
+                            ),
+                        )
+                    )
+                )
+            }
+            val stats = TarGzExtractor.extract(archive, dest)
+            assertEquals(1, stats.files)
+            assertEquals(
+                "data", File(dest, "deep/nested/dir/file.txt").readText(),
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun installRefusesUnverifiedArchive() {
         val dir = Files.createTempDirectory("tanto-pack").toFile()
         try {
@@ -405,9 +794,9 @@ class UbuntuPackTest {
             "supervisor state must not be bound: ${cmd.argv}",
             cmd.argv.any { it.startsWith("/data/app/files/state") },
         )
-        // Guest command rides after --, untouched.
-        val sep = cmd.argv.indexOf("--")
-        assertEquals(listOf("/bin/sh", "-c", "id"), cmd.argv.drop(sep + 1))
+        // Guest command follows PRoot options directly: no "--".
+        assertFalse(cmd.argv.contains("--"))
+        assertEquals(listOf("/bin/sh", "-c", "id"), cmd.argv.takeLast(3))
         assertEquals("/root", cmd.env["HOME"])
         assertEquals("/tmp", cmd.env["TMPDIR"])
         assertEquals("/data/app/files/guest-state/tmp", cmd.env["PROOT_TMP_DIR"])
