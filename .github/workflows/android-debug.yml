@@ -15,12 +15,26 @@ permissions:
 # libproot.so/libproot-loader.so, and a PRoot-less APK uploaded
 # green. Pipes must never hide a failure again; assertions below
 # also check the artifacts themselves, not just exit codes.
+#
+# Signing (Phase A3, docs/CI_SIGNING.md): persistent signing secrets
+# are available ONLY on trusted events -- push to main and
+# workflow_dispatch from main -- where workflow and code both come
+# from reviewed main. Pull requests (same-repo or fork) and dispatch
+# from any other ref build/test with ephemeral signing and reference
+# no secrets at all: PR code (Gradle scripts, tests, build-proot.sh)
+# is unreviewed and must never see the keystore. Trusted builds keep
+# the fail-closed pinned-fingerprint check below.
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Signing-secret guard
+        run: |
+          set -euo pipefail
+          python3 tools/check_workflow_signing.py
+          python3 tools/test_check_workflow_signing.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,8 +53,8 @@ jobs:
                    app/src/main/jniLibs/arm64-v8a/libproot-loader.so; do
             test -s "$f" || { echo "::error::missing or empty $f after PRoot build"; exit 1; }
           done
-      - name: Decode signing keystore (same-repo only)
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+      - name: Decode signing keystore (trusted events only)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           KS_B64: ${{ secrets.TANTO_KEYSTORE_B64 }}
           KS_PASSWORD: ${{ secrets.TANTO_KEYSTORE_PASSWORD }}
@@ -64,13 +78,20 @@ jobs:
           else
             echo "::warning::signing: NO secret set yet (ephemeral) - install-over NOT guaranteed"
           fi
-      - name: Build + unit tests
+      - name: Build + unit tests (trusted, persistent signing)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           TANTO_KEYSTORE_PASSWORD: ${{ secrets.TANTO_KEYSTORE_PASSWORD }}
           TANTO_KEY_ALIAS: ${{ secrets.TANTO_KEY_ALIAS }}
           TANTO_KEY_PASSWORD: ${{ secrets.TANTO_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          gradle :app:assembleDebug :app:testDebugUnitTest --stacktrace
+      - name: Build + unit tests (untrusted, ephemeral signing, no secrets)
+        if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          echo "::warning::untrusted event: ephemeral signing, install-over NOT guaranteed"
           gradle :app:assembleDebug :app:testDebugUnitTest --stacktrace
       - name: BUILD_INFO + fingerprint
         env:
