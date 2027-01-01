@@ -16,8 +16,10 @@ import kotlin.concurrent.thread
 // The script is idempotent: every step is safe to re-run after a
 // kill at any point. It creates every directory the daemon assumes,
 // self-repairs dpkg state left by an interrupted package operation,
-// and only then writes its done-marker (in /state, outside the
-// rootfs, so a rootfs swap re-runs bootstrap against kept state).
+// and only then writes its done-marker (in guest /state, the
+// dedicated guest-state dir outside the rootfs — never the
+// host-only SupervisorStore dir — so a rootfs swap re-runs
+// bootstrap against kept guest state).
 // It installs nothing: package installation is a later slice, so a
 // cold bootstrap is bounded and measurable on its own.
 
@@ -114,7 +116,7 @@ class BootstrapRunner(
     private val manifest: PackManifest = UbuntuPackPin.MANIFEST,
 ) {
     fun isDone(): Boolean {
-        val marker = File(layout.state, BootstrapScript.MARKER_NAME)
+        val marker = File(layout.guestState, BootstrapScript.MARKER_NAME)
         return BootstrapScript.isDone(
             if (marker.isFile) marker.readText() else null, manifest.id,
         )

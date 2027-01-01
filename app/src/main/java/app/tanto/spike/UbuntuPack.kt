@@ -87,13 +87,17 @@ class PackLayout(
     // Outside the rootfs, bind-mounted in: survive swap/rollback/wipe.
     val home = File(filesDir, "home")
     val workspaces = File(filesDir, "workspaces")
+    // Host-only supervisor state (SupervisorStore): NEVER bind-mounted
+    // into the guest, so guest code cannot read or tamper with the
+    // supervisor snapshot/log. Guest-visible state gets its own dir.
     val state = File(filesDir, "state")
-    val tmp = File(filesDir, "state/tmp")
-    val cache = File(filesDir, "state/cache")
+    val guestState = File(filesDir, "guest-state")
+    val tmp = File(filesDir, "guest-state/tmp")
+    val cache = File(filesDir, "guest-state/cache")
 
     /** Every host dir the guest/daemon assumes, created before launch. */
     fun ensureHostDirs() {
-        for (dir in listOf(packDir, home, workspaces, state, tmp, cache)) {
+        for (dir in listOf(packDir, home, workspaces, guestState, tmp, cache)) {
             if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
                 throw IOException("cannot create ${dir.absolutePath}")
             }

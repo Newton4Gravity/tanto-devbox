@@ -15,9 +15,10 @@ import java.io.File
 //   rootfs      -> /            (the pinned Ubuntu pack, swappable)
 //   home        -> /root        (outside rootfs: survives swap)
 //   workspaces  -> /workspaces  (outside rootfs)
-//   state       -> /state       (outside rootfs; daemon state)
-//   state/tmp   -> /tmp         (created before launch, TMPDIR)
-//   state/cache -> /root/.cache (created before launch)
+//   guest-state -> /state       (dedicated guest state; the host-only
+//                                SupervisorStore dir is never bound)
+//   guest-state/tmp   -> /tmp   (created before launch, TMPDIR)
+//   guest-state/cache -> /root/.cache (created before launch)
 //   /dev, /proc, /sys bound from host (standard PRoot guest setup;
 //   device nodes are never extracted from the tarball).
 //
@@ -31,7 +32,7 @@ data class ProotPaths(
     val rootfs: File,
     val home: File,
     val workspaces: File,
-    val state: File,
+    val guestState: File,
     val tmp: File,
     val cache: File,
 ) {
@@ -43,7 +44,7 @@ data class ProotPaths(
             rootfs = layout.rootfs,
             home = layout.home,
             workspaces = layout.workspaces,
-            state = layout.state,
+            guestState = layout.guestState,
             tmp = layout.tmp,
             cache = layout.cache,
         )
@@ -69,7 +70,7 @@ object ProotArgv {
         for ((label, dir) in listOf(
             "proot" to paths.proot, "rootfs" to paths.rootfs,
             "home" to paths.home, "workspaces" to paths.workspaces,
-            "state" to paths.state, "tmp" to paths.tmp, "cache" to paths.cache,
+            "guestState" to paths.guestState, "tmp" to paths.tmp, "cache" to paths.cache,
         )) {
             require(dir.isAbsolute) { "$label path must be absolute: ${dir.path}" }
         }
@@ -94,7 +95,7 @@ object ProotArgv {
             "-b", "/sys",
             "-b", "${paths.home.absolutePath}:$GUEST_HOME",
             "-b", "${paths.workspaces.absolutePath}:$GUEST_WORKSPACES",
-            "-b", "${paths.state.absolutePath}:$GUEST_STATE",
+            "-b", "${paths.guestState.absolutePath}:$GUEST_STATE",
             "-b", "${paths.tmp.absolutePath}:$GUEST_TMP",
             "-b", "${paths.cache.absolutePath}:$GUEST_CACHE",
             "-w", GUEST_HOME,

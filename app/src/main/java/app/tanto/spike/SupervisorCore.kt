@@ -312,7 +312,7 @@ object ChildResolver {
                     "(sh=$guestSh sleep=$guestSleep); reinstall the pinned pack"
             )
         }
-        val marker = File(layout.state, BootstrapScript.MARKER_NAME)
+        val marker = File(layout.guestState, BootstrapScript.MARKER_NAME)
         val bootstrapDone = try {
             BootstrapScript.isDone(
                 if (marker.isFile) marker.readText() else null, manifest.id,

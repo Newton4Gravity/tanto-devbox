@@ -261,7 +261,7 @@ class UbuntuPackTest {
             val layout = PackLayout(dir, manifestFor(rootfsTar("v1")))
             layout.ensureHostDirs()
             // State outside the rootfs must survive every swap.
-            File(layout.state, "daemon-state.txt").writeText("state")
+            File(layout.guestState, "daemon-state.txt").writeText("state")
 
             var manifest = manifestFor(v1)
             val inst1 = installer(dir, manifest) { _, _ ->
@@ -290,7 +290,7 @@ class UbuntuPackTest {
             inst2.rollback()
             assertEquals("v2", File(layout.rootfs, "etc/marker").readText())
             assertEquals(
-                "state", File(layout.state, "daemon-state.txt").readText(),
+                "state", File(layout.guestState, "daemon-state.txt").readText(),
             )
             assertFalse(layout.stagingRootfs.exists())
         } finally {
@@ -378,9 +378,9 @@ class UbuntuPackTest {
             rootfs = File(base, "rootfs"),
             home = File(base, "home"),
             workspaces = File(base, "workspaces"),
-            state = File(base, "state"),
-            tmp = File(base, "state/tmp"),
-            cache = File(base, "state/cache"),
+            guestState = File(base, "guest-state"),
+            tmp = File(base, "guest-state/tmp"),
+            cache = File(base, "guest-state/cache"),
         )
     }
 
@@ -393,19 +393,24 @@ class UbuntuPackTest {
         for (bind in listOf(
             "/data/app/files/home:/root",
             "/data/app/files/workspaces:/workspaces",
-            "/data/app/files/state:/state",
-            "/data/app/files/state/tmp:/tmp",
-            "/data/app/files/state/cache:/root/.cache",
+            "/data/app/files/guest-state:/state",
+            "/data/app/files/guest-state/tmp:/tmp",
+            "/data/app/files/guest-state/cache:/root/.cache",
             "/dev", "/proc", "/sys",
         )) {
             assertTrue("missing bind $bind in ${cmd.argv}", cmd.argv.contains(bind))
         }
+        // The host-only SupervisorStore dir is never guest-visible.
+        assertFalse(
+            "supervisor state must not be bound: ${cmd.argv}",
+            cmd.argv.any { it.startsWith("/data/app/files/state") },
+        )
         // Guest command rides after --, untouched.
         val sep = cmd.argv.indexOf("--")
         assertEquals(listOf("/bin/sh", "-c", "id"), cmd.argv.drop(sep + 1))
         assertEquals("/root", cmd.env["HOME"])
         assertEquals("/tmp", cmd.env["TMPDIR"])
-        assertEquals("/data/app/files/state/tmp", cmd.env["PROOT_TMP_DIR"])
+        assertEquals("/data/app/files/guest-state/tmp", cmd.env["PROOT_TMP_DIR"])
         assertEquals("/data/app/lib/libproot-loader.so", cmd.env["PROOT_LOADER"])
     }
 

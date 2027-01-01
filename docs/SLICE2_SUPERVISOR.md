@@ -10,6 +10,8 @@ the path Slice 3+ builds on.
   machine, backoff, lock policy, exit decisions, child resolution,
   log redaction. Every rule unit-tested (`SupervisorTest`).
 - `SupervisorStore.kt` — durable state + log under `filesDir/state/`
+  (host-only: never bind-mounted into the PRoot guest; guest `/state`
+  is the separate `filesDir/guest-state/`)
   (outside any future rootfs). Atomic snapshot save (temp + fsync +
   rename); bounded log (256 KB + one rotation, fsync per line,
   redacted, 500-char line cap); bounded tail reads for UI.
@@ -34,7 +36,7 @@ the path Slice 3+ builds on.
   IDLE or STARTING — never RUNNING for a child it does not own.
 - **Child:** PRoot slot (`nativeLibraryDir/libproot.so`, with
   `PROOT_LOADER` when `libproot-loader.so` ships, `PROOT_TMP_DIR`
-  under `state/tmp`) when present, else placeholder shell
+  under `guest-state/tmp`) when present, else placeholder shell
   (`/system/bin/sh` exec'ing `sleep`, so the supervised pid is the
   sleeper — no orphan grandchild). PRoot guest is a placeholder
   (`-r / -- /system/bin/sleep`) until Slice 3 rootfs.
