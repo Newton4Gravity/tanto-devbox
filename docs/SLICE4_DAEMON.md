@@ -9,11 +9,11 @@ change: the existing CI builds PRoot and runs `testDebugUnitTest`.
 
 `libproot.so -0 --kill-on-exit -r <filesDir/rootfs> -b /dev
 -b /proc -b /sys -b <home>:/root -b <workspaces>:/workspaces
--b <state>:/state -b <state/tmp>:/tmp -b <state/cache>:/root/.cache
+-b <guest-state>:/state -b <guest-state/tmp>:/tmp -b <guest-state/cache>:/root/.cache
 -w /root /bin/sh -c 'echo tanto-daemon-ready; exec /usr/bin/sleep 86400'`
 
 Env is exactly the `ProotArgv` env bootstrap uses (`HOME=/root`,
-guest `PATH`, `PROOT_TMP_DIR=<state/tmp>`, `PROOT_LOADER` naming
+guest `PATH`, `PROOT_TMP_DIR=<guest-state/tmp>`, `PROOT_LOADER` naming
 the shipped loader), so daemon and bootstrap launch the guest
 identically except for the guest command. The guest shell execs
 sleep, so the guest leader is the sleeper: one supervised tree
@@ -49,7 +49,7 @@ would be a phantom success. Refusals:
 - rootfs `.tanto-pack` marker missing/unreadable, or installed
   pack id != pinned pack id (reinstall the pinned pack);
 - guest `/bin/sh` or `/usr/bin/sleep` missing in the rootfs;
-- bootstrap marker (`state/bootstrap-v2.done`) missing or stale
+- bootstrap marker (`guest-state/bootstrap-v2.done`) missing or stale
   for the pinned pack (run the bootstrap child first);
 - host dirs under `filesDir` cannot be created.
 
